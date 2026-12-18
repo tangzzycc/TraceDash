@@ -29,6 +29,10 @@ def test_kernel_classifier_covers_rocm_and_cuda() -> None:
     assert classify_kernel("Memcpy DtoH", cat="gpu_memcpy") == "Memory Copy / Memset"
     assert classify_kernel("__amd_rocclr_copyBuffer.kd") == "Memory Copy / Memset"
     assert classify_kernel("_gemma_fused_add_rmsnorm_kernel.kd") == "Norm & Elementwise"
+    assert (
+        classify_kernel("fused_recurrent_gated_delta_rule_packed_decode_kernel.kd") == "Attention"
+    )
+    assert classify_kernel("_scatter_states_kernel.kd") == "Memory Copy / Memset"
     assert classify_kernel("rcclKernel_AllReduce_RING_LL") == "Collective Comm"
 
 

@@ -77,8 +77,8 @@ def _downsample_spans(
 def build_trace_timeline(
     path: Path,
     *,
-    max_gpu_events: int = 8000,
-    max_cpu_events: int = 8000,
+    max_gpu_events: int = 16000,
+    max_cpu_events: int = 10000,
     min_gap_us: float = 500.0,
 ) -> dict[str, Any]:
     """Extract multi-lane timeline tracks for native 60fps Canvas rendering in the browser."""
@@ -209,25 +209,7 @@ def build_trace_timeline(
             }
         )
 
-    # 1. GPU Stream tracks first (most critical for GPU optimization)
-    if gpu_by_stream:
-        sorted_streams = sorted(
-            gpu_by_stream.items(),
-            key=lambda kv: sum(e - s for s, e, *_ in kv[1]),
-            reverse=True,
-        )[:6]
-        per_stream_budget = max(1000, max_gpu_events // max(1, len(sorted_streams)))
-        for stream_id, spans in sorted_streams:
-            _pack_track(
-                f"gpu_stream_{stream_id}",
-                f"GPU Stream {stream_id}",
-                "gpu",
-                spans,
-                budget=per_stream_budget,
-                max_depth=3,
-            )
-
-    # 2. User annotations / vLLM step ranges
+    # 1. User annotations / vLLM step ranges at the very top as the macro ruler
     if annotations:
         _pack_track(
             "annotations",
@@ -238,7 +220,31 @@ def build_trace_timeline(
             max_depth=3,
         )
 
-    # 3. Host Sync track (cudaStreamSynchronize / hipStreamSynchronize)
+    # 2. GPU Stream tracks ordered by kernel count descending so the primary compute
+    #    stream always sits above auxiliary async-copy streams, with dynamic budget sharing.
+    if gpu_by_stream:
+        sorted_streams = sorted(
+            gpu_by_stream.items(),
+            key=lambda kv: (len(kv[1]), sum(e - s for s, e, *_ in kv[1])),
+            reverse=True,
+        )[:6]
+        remaining_budget = max_gpu_events
+        for idx, (stream_id, spans) in enumerate(sorted_streams):
+            streams_left = len(sorted_streams) - idx
+            share = max(1000, remaining_budget // max(1, streams_left))
+            budget = min(len(spans), max(share, remaining_budget - (streams_left - 1) * 500))
+            remaining_budget = max(0, remaining_budget - budget)
+            role = "Main" if idx == 0 else "Aux"
+            _pack_track(
+                f"gpu_stream_{stream_id}",
+                f"GPU Stream {stream_id} ({role})",
+                "gpu",
+                spans,
+                budget=budget,
+                max_depth=3,
+            )
+
+    # 3. Host Sync track immediately below GPU streams to align idle bubbles
     if sync_events:
         _pack_track(
             "host_sync",

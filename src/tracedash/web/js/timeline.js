@@ -106,7 +106,7 @@ export class TraceTimelineViewer {
 
     this.viewStart = 0;
     this.viewEnd = this.durationUs;
-    this.labelWidth = 180;
+    this.labelWidth = 196;
     this.rulerHeight = 28;
     this.rowHeight = 21;
     this.rowGap = 2;

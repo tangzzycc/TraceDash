@@ -56,7 +56,55 @@ const CONTENT = {
       { keys: ["Esc"], desc: "取消当前切片选中与区间测量高亮" },
     ],
 
-    sec_serving: "三、大模型推理服务指标术语（vLLM / Serving）",
+    sec_timeline: "三、如何读懂「时间轴分析」（泳道结构与 4 步实战排查）",
+    tl_intro: "时间轴（Timeline）按「宏观阶段 → GPU 硬件真实执行 → 同步阻塞 → 上层 CPU 算子发射 → 硬件波形」自上而下严格对齐同一横轴时间（单位 ms / us），这与 Google Perfetto 的工业标准一致：",
+    tl_lanes: [
+      {
+        order: "Track 1",
+        name: "Step Annotations（推理步进标尺）",
+        role: "宏观定位",
+        desc: "标出 vLLM 每一次前向步进（如 execute_context_1 为 Prefill，execute_context_0_generation_1 为连续 Decode Step）。先看这一行就能瞬间区分哪一段是首字 Prefill、哪一段是逐 Token 解码。",
+      },
+      {
+        order: "Track 2",
+        name: "GPU Stream Main（主计算流，如 GPU Stream 1）",
+        role: "核心算力轨",
+        desc: "模型 99% 的真实计算 Kernel（GEMM 矩阵乘、PagedAttention、Gated DeltaNet、RMSNorm、Triton 融合算子）都在这条主泳道按时间顺序紧凑执行。切片之间的红色高亮区就是 GPU 空泡（Idle Bubbles）。",
+      },
+      {
+        order: "Track 3",
+        name: "GPU Stream Aux（辅助异步流，如 GPU Stream 3）",
+        role: "异步拷贝/通信轨",
+        desc: "vLLM 为了不阻塞主计算，会另开辅助流做异步小数据拷贝（如每步取回 4 字节 sampled_token_id）。注意：在 ROCm 上辅助流的 __amd_rocclr_copyBuffer.kd 常把「等待主计算流完成事件」的时间算进切片长度，看到它与主计算流平行重叠是正常现象，重点仍是看主计算流有没有空泡。",
+      },
+      {
+        order: "Track 4",
+        name: "Host Sync Calls（主机同步阻塞点）",
+        role: "空泡元凶定位",
+        desc: "专门提取出 hipStreamSynchronize / cudaDeviceSynchronize 等强制 CPU 死等 GPU 的调用，紧贴 GPU 泳道下方。如果 GPU 出现红色空泡且正下方正好有一个黄色 Host Sync 切片，就说明是同步调用打断了流水线。",
+      },
+      {
+        order: "Track 5",
+        name: "PyTorch Operators（CPU 算子火焰栈）",
+        role: "代码归因层",
+        desc: "按调用嵌套深度叠放的 aten:: / vllm:: / _rocm_C:: 算子栈。GPU 干的每一块活都是由这里的 CPU 算子下发的；点击切片可查看精确输入张量 Input Shapes，帮你定位到具体网络层和矩阵维度。",
+      },
+      {
+        order: "Track 6",
+        name: "GPU Util / Power（硬件实时波形）",
+        role: "宏观印证",
+        desc: "在采样窗口内以高频采集的 GPU 利用率曲线，用于与上方微秒级 Kernel 密度相互印证。",
+      },
+    ],
+    tl_playbook_title: "实战 4 步读图法：",
+    tl_playbook: [
+      "① 框选一步测速：放大到连续 Decode 区域，按住 Shift 拖拽框选相邻两个 Step 之间的区间 Δt，1000 / Δt(ms) 就是当前真实的单流 Decode 速度（tok/s），可与「推理总览」直接对照。",
+      "② 垂直对齐抓空泡：如果 GPU Active % 偏低（< 80%），放大红色空泡区（或直接点下方「GPU 空泡区间」表格任意行），垂直向下看 Host Sync Calls 和 PyTorch Operators，立刻锁定是 .item() 同步、Python 调度还是小算子发射开销。",
+      "③ 分类过滤找大头：点击时间轴上方的算子分类色块（GEMM / Attention / Triton Custom / Norm / Memory Copy）可单独开关高亮，配合下方「热点 GPU Kernels」表，点击任意一行自动缩放定位到该算子最耗时的一次调用。",
+      "④ 区分历史胶囊来源：右上角「历史 Trace」栏中，绿色「在线」是当前页面点击「采样并分析」抓取的实时请求，紫色「导入」是在「Trace 对比」上传的离线文件，鼠标悬停可看完整 Prompt 与 Profile ID。",
+    ],
+
+    sec_serving: "四、大模型推理服务指标术语（vLLM / Serving）",
     serving_terms: [
       {
         term: "Gen Throughput",
@@ -140,7 +188,7 @@ const CONTENT = {
       },
     ],
 
-    sec_gpu: "四、底层 GPU 遥测与算子时间轴术语（GPU & Profiler）",
+    sec_gpu: "五、底层 GPU 遥测与算子时间轴术语（GPU & Profiler）",
     gpu_terms: [
       {
         term: "GPU Active % / Busy Union",
@@ -216,7 +264,7 @@ const CONTENT = {
       },
     ],
 
-    sec_triage: "五、典型性能问题速查决策表",
+    sec_triage: "六、典型性能问题速查决策表",
     triage_cols: ["现象 / 症状", "先去哪里看", "常见根因", "建议排查动作"],
     triage_rows: [
       [
@@ -300,7 +348,55 @@ const CONTENT = {
       { keys: ["Esc"], desc: "Clear selected slice and measurement overlay" },
     ],
 
-    sec_serving: "3. LLM Serving & vLLM Metrics Glossary",
+    sec_timeline: "3. How to Read the Timeline Profiler (Tracks & 4-Step Playbook)",
+    tl_intro: "All tracks share a single synchronized microsecond/millisecond time axis ordered from macro inference steps down to GPU execution, sync stalls, CPU operator launches, and hardware telemetry—matching Google Perfetto conventions:",
+    tl_lanes: [
+      {
+        order: "Track 1",
+        name: "Step Annotations (Inference Step Ruler)",
+        role: "Macro phases",
+        desc: "Marks each vLLM forward step (Prefill vs Decode steps). Scan this top track first to separate the initial prompt prefill from steady-state token decoding.",
+      },
+      {
+        order: "Track 2",
+        name: "GPU Stream (Main, e.g. GPU Stream 1)",
+        role: "Primary compute",
+        desc: "Executes 99% of model math kernels (GEMM, PagedAttention, Gated DeltaNet, RMSNorm, Triton ops). Red shaded overlays highlight GPU Idle Bubbles where compute units sat waiting.",
+      },
+      {
+        order: "Track 3",
+        name: "GPU Stream (Aux, e.g. GPU Stream 3)",
+        role: "Async copy / comm",
+        desc: "Auxiliary streams handle non-blocking work such as vLLM async D2H token-ID copies (4 bytes/step). On ROCm, __amd_rocclr_copyBuffer.kd durations on Aux streams often include event-wait time while overlapping with the Main stream—focus primarily on Main stream continuity.",
+      },
+      {
+        order: "Track 4",
+        name: "Host Sync Calls",
+        role: "Stall attribution",
+        desc: "Highlights blocking hip/cudaStreamSynchronize calls right below the GPU streams. A yellow Host Sync slice directly beneath a red GPU gap pinpoints a CPU-GPU pipeline stall.",
+      },
+      {
+        order: "Track 5",
+        name: "PyTorch Operators (CPU Flame Stack)",
+        role: "Code attribution",
+        desc: "Depth-stacked aten:: / vllm:: / _rocm_C:: operators that launched the GPU kernels above. Click any slice to inspect exact tensor Input Shapes and trace-wide call counts.",
+      },
+      {
+        order: "Track 6",
+        name: "GPU Util / Power",
+        role: "Hardware strip",
+        desc: "High-frequency GPU compute utilization waveform captured during the profiling window to cross-check macro saturation.",
+      },
+    ],
+    tl_playbook_title: "4-Step Timeline Analysis Playbook:",
+    tl_playbook: [
+      "1. Measure one decode step: zoom into consecutive Decode steps and Shift+drag across one step (Δt). 1000 / Δt(ms) equals your real per-request decode speed in tok/s.",
+      "2. Align red idle bubbles vertically: if GPU Active % is low (< 80%), click any row in the GPU Idle Bubbles tab to zoom in, then look straight down at Host Sync Calls and PyTorch Operators to find .item() syncs or Python dispatch overhead.",
+      "3. Filter by category & jump from hotspots: toggle category chips above the minimap (GEMM / Attention / Triton / Norm / Memory Copy) or click any row in Top GPU Kernels to jump directly to its slowest execution.",
+      "4. Switch history traces: in the top-right Recent Traces pills, green 'Live' badges are real-time captures from this server while purple 'Import' badges are offline files uploaded in Trace Lab.",
+    ],
+
+    sec_serving: "4. LLM Serving & vLLM Metrics Glossary",
     serving_terms: [
       {
         term: "Gen Throughput",
@@ -384,7 +480,7 @@ const CONTENT = {
       },
     ],
 
-    sec_gpu: "4. GPU Telemetry & Kernel Timeline Glossary",
+    sec_gpu: "5. GPU Telemetry & Kernel Timeline Glossary",
     gpu_terms: [
       {
         term: "GPU Active % / Busy Union",
@@ -460,7 +556,7 @@ const CONTENT = {
       },
     ],
 
-    sec_triage: "5. Quick Bottleneck Triage Matrix",
+    sec_triage: "6. Quick Bottleneck Triage Matrix",
     triage_cols: ["Symptom", "Where to Look", "Likely Root Cause", "Recommended Action"],
     triage_rows: [
       [
@@ -578,6 +674,33 @@ export async function mountGuideView(root) {
           </div>`
           )
           .join("")}
+      </div>
+    </section>
+
+    <section class="guide-section" id="sec-timeline">
+      <h2 class="guide-h2">${escapeHtml(c.sec_timeline)}</h2>
+      <p class="term-desc" style="font-size:12.5px; color:var(--text-secondary);">${escapeHtml(c.tl_intro)}</p>
+      <div class="terms-grid">
+        ${c.tl_lanes
+          .map(
+            (lane) => `
+          <article class="term-card">
+            <div class="term-head">
+              <span class="term-name mono">${escapeHtml(lane.order)} · ${escapeHtml(lane.name)}</span>
+              <span class="badge">${escapeHtml(lane.role)}</span>
+            </div>
+            <p class="term-desc">${escapeHtml(lane.desc)}</p>
+          </article>`
+          )
+          .join("")}
+      </div>
+      <div class="card">
+        <div class="card-header"><h3 class="card-title">${escapeHtml(c.tl_playbook_title)}</h3></div>
+        <div class="diag-list">
+          ${c.tl_playbook
+            .map((step) => `<div class="diag-tip" style="background:var(--bg-elevated); border-color:var(--border-subtle);">${escapeHtml(step)}</div>`)
+            .join("")}
+        </div>
       </div>
     </section>
 

@@ -816,7 +816,13 @@ th {
   white-space: nowrap;
 }
 tr.clickable:hover { background: var(--accent-soft); cursor: pointer; }
-td.mono { font-family: var(--font-mono); word-break: break-all; }
+td.mono {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.45;
+  max-width: 780px;
+}
 td.num, th.num {
   text-align: right;
   font-family: var(--font-mono);

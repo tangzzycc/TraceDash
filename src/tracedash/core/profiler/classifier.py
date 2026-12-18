@@ -25,7 +25,8 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"^(memcpy|memset)|hipmemcpy|cudamemcpy|rocclr_copybuffer|rocclr_fillbuffer|"
             r"copybuffer|fillbuffer|copy_kernel|cat_?kernel|index_select|"
-            r"scatter_?kernel|gather_?kernel|transpose_?kernel|contiguous|fill_?kernel",
+            r"scatter_?kernel|gather_?kernel|scatter_states|gather_initial_states|"
+            r"compute_slot_mappings|transpose_?kernel|contiguous|fill_?kernel",
             re.I,
         ),
     ),
@@ -33,7 +34,8 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         "Attention",
         re.compile(
             r"flash_?attn|fmha|attn_fwd|attn_bwd|sdpa|paged_?attention|aotriton.*attn|"
-            r"fused_attention|xformers|flashinfer|mla_|short_kv|gdn_.*attn|chunk_gated_delta",
+            r"fused_attention|xformers|flashinfer|mla_|short_kv|gdn_.*attn|"
+            r"gdn_chunked|gated_delta_rule|chunk_gated_delta",
             re.I,
         ),
     ),
@@ -41,7 +43,8 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         "Convolution",
         re.compile(
             r"miopen|cudnn.*conv|naive_conv|implicitgemm|conv1d|conv2d|conv3d|"
-            r"conv_transpose|ck::tensor_operation.*conv|im2col|col2im|winograd",
+            r"conv_transpose|ck::tensor_operation.*conv|im2col|col2im|winograd|"
+            r"post_conv",
             re.I,
         ),
     ),
@@ -58,7 +61,7 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"triton_|_triton_|fused_snake|codec_nucleus|update_cnn_cache|"
             r"fused_qkv|fused_residual|rotary_embedding|reshape_and_cache|silu_and_mul|"
-            r"act_and_mul|rms_norm_kernel|fused_add_rms_norm",
+            r"act_and_mul|rms_norm_kernel|fused_add_rms_norm|^_fwd_kernel",
             re.I,
         ),
     ),
@@ -67,7 +70,8 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"elementwise|vectorized_elementwise|unrolled_elementwise|layer_?norm|"
             r"rms_?norm|group_?norm|batch_?norm|softmax|topk|radix_?sort|bitonic|"
-            r"silu|gelu|relu|mish|tanh|sigmoid|reduce_kernel|argmax|multinomial",
+            r"silu|gelu|relu|mish|tanh|sigmoid|reduce_kernel|argmax|multinomial|"
+            r"gumbel_sample",
             re.I,
         ),
     ),

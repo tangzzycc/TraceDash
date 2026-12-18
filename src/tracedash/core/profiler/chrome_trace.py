@@ -38,9 +38,8 @@ def _open_trace(path: Path):
     return path.open("rt", encoding="utf-8", errors="replace")
 
 
-def _short_name(name: str, limit: int = 140) -> str:
-    cleaned = " ".join(name.split())
-    return cleaned if len(cleaned) <= limit else cleaned[: limit - 3] + "..."
+def _short_name(name: str, _limit: int | None = None) -> str:
+    return " ".join(name.split())
 
 
 def _format_input_dims(raw_dims: Any) -> str:
