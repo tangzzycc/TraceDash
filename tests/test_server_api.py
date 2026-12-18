@@ -84,6 +84,9 @@ def test_server_full_lifecycle(tmp_path: Path) -> None:
 
     with TestClient(app) as tc:
         assert tc.get("/api/health").json()["status"] == "ok"
+        assert tc.get("/").status_code == 200
+        assert tc.get("/js/app.js").status_code == 200
+        assert tc.get("/vendor/echarts.min.js").status_code == 200
 
         # Register vLLM instance with auto-detection.
         r = tc.post(
