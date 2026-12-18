@@ -574,7 +574,7 @@ export async function mountOmniProfiler(root, ctx) {
           image_size: String(fd.get("image_size") || "512x512"),
           num_inference_steps: Number(fd.get("num_inference_steps") || 8),
           stages,
-          max_iterations: 48,
+          max_iterations: 0,
         }),
       });
       await openProfile(rec.profile_id);
