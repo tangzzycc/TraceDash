@@ -54,6 +54,7 @@ async def _wait_for_trace_files(
     prefix: str,
     before_files: set[Path],
     timeout_s: float = 30.0,
+    expected_count: int = 1,
 ) -> list[Path]:
     """Wait until matching GPU worker trace files appear and stop growing on disk."""
     deadline = time.monotonic() + timeout_s
@@ -77,12 +78,13 @@ async def _wait_for_trace_files(
                     if p.is_file() and _is_trace_file(p) and p not in before_files
                 ]
             if prefix_matches:
-                has_worker = any(not _is_frontend_trace(p) for p in prefix_matches)
+                worker_matches = [p for p in prefix_matches if not _is_frontend_trace(p)]
+                enough_workers = len(worker_matches) >= max(1, expected_count)
                 curr_sizes = {p: p.stat().st_size for p in prefix_matches}
                 if (
                     curr_sizes == last_sizes
                     and all(sz > 0 for sz in curr_sizes.values())
-                    and (has_worker or time.monotonic() >= fallback_deadline)
+                    and (enough_workers or time.monotonic() >= fallback_deadline)
                 ):
                     stable_ticks += 1
                     if stable_ticks >= 2:
@@ -207,8 +209,13 @@ class ProfileOrchestrator:
             self.store.save_profile_run(rec)
 
             try:
+                expected_count = len(stages) if stages and len(stages) > 1 else 1
                 found = await _wait_for_trace_files(
-                    profiler_dir, profile_id, before_files, timeout_s=wait_flush_timeout_s
+                    profiler_dir,
+                    profile_id,
+                    before_files,
+                    timeout_s=wait_flush_timeout_s,
+                    expected_count=expected_count,
                 )
                 rec.trace_files = [str(p) for p in found]
                 primary = _select_primary_trace(found)
