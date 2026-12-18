@@ -1,0 +1,241 @@
+"""FastAPI application factory and background telemetry collectors."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import time
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from tracedash import __version__
+from tracedash.config import Settings
+from tracedash.core.hardware import HardwareCollector
+from tracedash.core.models import AlertItem, InstanceConfig
+from tracedash.core.profiler import ProfileOrchestrator
+from tracedash.core.store import TelemetryStore
+from tracedash.engines import EngineRegistry, default_registry
+from tracedash.server.routes import build_router
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+
+class TraceDashState:
+    """Shared runtime container bound to FastAPI app.state."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        hardware: HardwareCollector | None = None,
+        registry: EngineRegistry | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.settings = settings
+        self.settings.data_dir.mkdir(parents=True, exist_ok=True)
+        self.settings.imported_traces_dir.mkdir(parents=True, exist_ok=True)
+        self.store = TelemetryStore(
+            settings.db_path,
+            ring_capacity=settings.ring_capacity,
+            retention_hours=settings.retention_hours,
+        )
+        self.hardware = hardware if hardware is not None else HardwareCollector()
+        self.registry = registry if registry is not None else default_registry()
+        self._owns_client = http_client is None
+        self.client = http_client if http_client is not None else httpx.AsyncClient()
+        self.high_freq_hardware = False
+        self.orchestrator = ProfileOrchestrator(
+            self.store,
+            on_profile_state_change=self._set_high_freq_hardware,
+        )
+        self._bg_tasks: list[asyncio.Task[None]] = []
+
+    def _set_high_freq_hardware(self, active: bool) -> None:
+        self.high_freq_hardware = active
+
+    def current_alerts(self) -> list[AlertItem]:
+        now_ms = int(time.time() * 1000)
+        alerts: list[AlertItem] = []
+        for hw in self.store.latest_hardware():
+            if hw.kind == "host" and (hw.swap_used_bytes or 0) > 256 * 1024**2:
+                swap_gib = (hw.swap_used_bytes or 0) / 1024**3
+                alerts.append(
+                    AlertItem(
+                        level="warning",
+                        code="SWAP_PRESSURE",
+                        source=hw.device_id,
+                        message=(
+                            f"Host swap usage elevated ({swap_gib:.2f} GiB); "
+                            "unified memory may be oversubscribed."
+                        ),
+                        timestamp_ms=now_ms,
+                    )
+                )
+            if hw.temp_c is not None and hw.temp_c >= 90.0:
+                alerts.append(
+                    AlertItem(
+                        level="critical",
+                        code="THERMAL_HIGH",
+                        source=hw.device_id,
+                        message=f"{hw.name} temperature is {hw.temp_c:.1f} C.",
+                        timestamp_ms=now_ms,
+                    )
+                )
+        for inst in self.store.list_instances():
+            snap = self.store.latest_metrics(inst.id)
+            if snap is None:
+                continue
+            if not snap.healthy:
+                alerts.append(
+                    AlertItem(
+                        level="critical",
+                        code="INSTANCE_UNHEALTHY",
+                        source=inst.id,
+                        message=(
+                            f"Instance '{inst.name}' scrape failed: {snap.error or 'unreachable'}"
+                        ),
+                        timestamp_ms=now_ms,
+                    )
+                )
+            elif snap.values.get("preemptions_rate", 0.0) > 0:
+                alerts.append(
+                    AlertItem(
+                        level="warning",
+                        code="KV_PREEMPTION",
+                        source=inst.id,
+                        message=f"Instance '{inst.name}' is experiencing KV cache preemptions.",
+                        timestamp_ms=now_ms,
+                    )
+                )
+        return alerts
+
+    async def register_initial_instances(self) -> None:
+        for spec in self.settings.initial_instances:
+            url = spec.url.rstrip("/")
+            inst_id = f"{spec.engine_type}_{hashlib.sha1(url.encode()).hexdigest()[:8]}"
+            adapter = self.registry.get(spec.engine_type)
+            if adapter is None:
+                adapter = await self.registry.detect(url, self.client) or self.registry.get("vllm")
+            engine_type = adapter.engine_type if adapter else "vllm"
+            caps = (
+                adapter.capabilities()
+                if adapter
+                else InstanceConfig(id="x", name="x", engine_type="vllm", base_url=url).capabilities
+            )
+            inst = InstanceConfig(
+                id=inst_id,
+                name=spec.name or f"{engine_type} ({url.split('://')[-1]})",
+                engine_type=engine_type,
+                base_url=url,
+                profiler_dir=spec.profiler_dir,
+                capabilities=caps,
+                created_at_ms=int(time.time() * 1000),
+            )
+            self.store.upsert_instance(inst)
+
+    async def start_background_tasks(self) -> None:
+        await self.register_initial_instances()
+        self._bg_tasks = [
+            asyncio.create_task(self._hardware_loop(), name="tracedash-hw"),
+            asyncio.create_task(self._metrics_loop(), name="tracedash-metrics"),
+            asyncio.create_task(self._flush_loop(), name="tracedash-flush"),
+        ]
+
+    async def stop_background_tasks(self) -> None:
+        for task in self._bg_tasks:
+            task.cancel()
+        for task in self._bg_tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        self._bg_tasks.clear()
+        self.store.close()
+        if self._owns_client:
+            await self.client.aclose()
+
+    async def _hardware_loop(self) -> None:
+        while True:
+            samples = await asyncio.to_thread(self.hardware.sample_all)
+            if samples:
+                self.store.record_hardware(samples)
+            interval = (
+                self.settings.hardware_profile_interval_s
+                if self.high_freq_hardware
+                else self.settings.hardware_interval_s
+            )
+            await asyncio.sleep(max(0.1, interval))
+
+    async def _metrics_loop(self) -> None:
+        while True:
+            instances = self.store.list_instances()
+            for inst in instances:
+                adapter = self.registry.get(inst.engine_type)
+                if adapter is None:
+                    continue
+                snap = await adapter.scrape_metrics(inst, self.client)
+                self.store.record_metrics(snap)
+            await asyncio.sleep(max(0.2, self.settings.metrics_interval_s))
+
+    async def _flush_loop(self) -> None:
+        tick = 0
+        while True:
+            await asyncio.sleep(2.0)
+            await asyncio.to_thread(self.store.flush)
+            tick += 1
+            if tick % 150 == 0:
+                await asyncio.to_thread(self.store.prune_expired)
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    hardware: HardwareCollector | None = None,
+    registry: EngineRegistry | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    start_collectors: bool = True,
+) -> FastAPI:
+    cfg = settings if settings is not None else Settings()
+    state = TraceDashState(cfg, hardware=hardware, registry=registry, http_client=http_client)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if start_collectors:
+            await state.start_background_tasks()
+        else:
+            await state.register_initial_instances()
+        try:
+            yield
+        finally:
+            await state.stop_background_tasks()
+
+    app = FastAPI(title="TraceDash", version=__version__, lifespan=lifespan)
+    app.state.td = state
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.include_router(build_router())
+
+    if WEB_DIR.is_dir():
+        for subdir in ("css", "js", "vendor"):
+            sub_path = WEB_DIR / subdir
+            if sub_path.is_dir():
+                app.mount(f"/{subdir}", StaticFiles(directory=str(sub_path)), name=f"web-{subdir}")
+
+        index_html = WEB_DIR / "index.html"
+        if index_html.is_file():
+
+            @app.get("/", include_in_schema=False)
+            async def serve_index() -> FileResponse:
+                return FileResponse(index_html)
+
+    return app
