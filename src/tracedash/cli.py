@@ -31,7 +31,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="URL",
-        help="Register a vLLM server URL on startup (repeatable)",
+        help="Register a standalone vLLM server URL on startup (repeatable)",
+    )
+    serve.add_argument(
+        "--vllm-omni",
+        action="append",
+        default=[],
+        metavar="URL",
+        help="Register a vLLM-Omni multi-stage server URL on startup (repeatable)",
     )
     serve.add_argument(
         "--profiler-dir",
@@ -115,6 +122,13 @@ def main(argv: list[str] | None = None) -> int:
                 profiler_dir=args.profiler_dir,
             )
             for url in args.vllm
+        ] + [
+            InitialInstanceSpec(
+                url=url.rstrip("/"),
+                engine_type="vllm_omni",
+                profiler_dir=args.profiler_dir,
+            )
+            for url in args.vllm_omni
         ]
         settings = Settings(
             host=args.host,

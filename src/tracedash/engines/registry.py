@@ -38,7 +38,9 @@ class EngineRegistry:
 
 def default_registry() -> EngineRegistry:
     from tracedash.engines.vllm.adapter import VLLMEngineAdapter
+    from tracedash.engines.vllm_omni.adapter import VLLMOmniEngineAdapter
 
     registry = EngineRegistry()
     registry.register(VLLMEngineAdapter())
+    registry.register(VLLMOmniEngineAdapter())
     return registry

@@ -25,6 +25,10 @@ class PromSnapshot:
     timestamp_s: float
     scalars: dict[str, float] = field(default_factory=dict)
     histograms: dict[str, PromHistogram] = field(default_factory=dict)
+    labeled_scalars: dict[str, list[tuple[dict[str, str], float]]] = field(default_factory=dict)
+    labeled_histograms: dict[str, dict[tuple[tuple[str, str], ...], PromHistogram]] = field(
+        default_factory=dict
+    )
     models: set[str] = field(default_factory=set)
     metric_names: set[str] = field(default_factory=set)
 
@@ -39,10 +43,14 @@ def _parse_labels(raw: str | None) -> dict[str, str]:
 
 
 def parse_prometheus_text(text: str, timestamp_s: float) -> PromSnapshot:
-    """Parse Prometheus text exposition format, aggregating series by metric name."""
+    """Parse Prometheus text exposition format, aggregating global and labeled series."""
     snap = PromSnapshot(timestamp_s=timestamp_s)
     scalars: dict[str, float] = defaultdict(float)
     hists: dict[str, PromHistogram] = defaultdict(PromHistogram)
+    labeled_scalars: dict[str, list[tuple[dict[str, str], float]]] = defaultdict(list)
+    labeled_hists: dict[str, dict[tuple[tuple[str, str], ...], PromHistogram]] = defaultdict(
+        lambda: defaultdict(PromHistogram)
+    )
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -65,24 +73,38 @@ def parse_prometheus_text(text: str, timestamp_s: float) -> PromSnapshot:
             snap.models.add(model_name)
         snap.metric_names.add(name)
 
+        non_le_key = tuple(sorted((k, v) for k, v in labels.items() if k != "le"))
+
         if name.endswith("_bucket") and "le" in labels:
             base = name[: -len("_bucket")]
             le_str = labels["le"]
             le = math.inf if le_str == "+Inf" else float(le_str)
             hists[base].buckets[le] = hists[base].buckets.get(le, 0.0) + val
+            lh = labeled_hists[base][non_le_key]
+            lh.buckets[le] = lh.buckets.get(le, 0.0) + val
         elif name.endswith("_sum"):
             base = name[: -len("_sum")]
             hists[base].total_sum += val
             scalars[name] += val
+            labeled_hists[base][non_le_key].total_sum += val
+            labeled_scalars[name].append((labels, val))
         elif name.endswith("_count"):
             base = name[: -len("_count")]
             hists[base].total_count += val
             scalars[name] += val
+            labeled_hists[base][non_le_key].total_count += val
+            labeled_scalars[name].append((labels, val))
         else:
             scalars[name] += val
+            labeled_scalars[name].append((labels, val))
 
     snap.scalars = dict(scalars)
     snap.histograms = {k: v for k, v in hists.items() if v.buckets}
+    snap.labeled_scalars = dict(labeled_scalars)
+    snap.labeled_histograms = {
+        k: {lk: lv for lk, lv in v.items() if lv.buckets or lv.total_count > 0}
+        for k, v in labeled_hists.items()
+    }
     return snap
 
 
@@ -177,6 +199,72 @@ class RateAndQuantileCalculator:
             if val is not None:
                 out[label] = round(val * scale, 3)
         return out
+
+    def labeled_histogram_window_stats(
+        self,
+        instance_id: str,
+        curr: PromSnapshot,
+        base_name: str,
+        group_by: tuple[str, ...],
+        scale: float = 1.0,
+    ) -> dict[tuple[str, ...], dict[str, float]]:
+        """Compute windowed mean/p50/p99 per label-value tuple (e.g. per stage or transfer edge)."""
+        curr_map = curr.labeled_histograms.get(base_name)
+        if not curr_map:
+            return {}
+        prev = self._prev.get(instance_id)
+        prev_map = prev.labeled_histograms.get(base_name) if prev else None
+
+        grouped_curr: dict[tuple[str, ...], PromHistogram] = defaultdict(PromHistogram)
+        for label_items, hist in curr_map.items():
+            ldict = dict(label_items)
+            gkey = tuple(ldict.get(k, "") for k in group_by)
+            dst = grouped_curr[gkey]
+            dst.total_sum += hist.total_sum
+            dst.total_count += hist.total_count
+            for b, c in hist.buckets.items():
+                dst.buckets[b] = dst.buckets.get(b, 0.0) + c
+
+        grouped_prev: dict[tuple[str, ...], PromHistogram] = defaultdict(PromHistogram)
+        if prev_map:
+            for label_items, hist in prev_map.items():
+                ldict = dict(label_items)
+                gkey = tuple(ldict.get(k, "") for k in group_by)
+                dst = grouped_prev[gkey]
+                dst.total_sum += hist.total_sum
+                dst.total_count += hist.total_count
+                for b, c in hist.buckets.items():
+                    dst.buckets[b] = dst.buckets.get(b, 0.0) + c
+
+        results: dict[tuple[str, ...], dict[str, float]] = {}
+        for gkey, h_curr in grouped_curr.items():
+            h_prev = grouped_prev.get(gkey)
+            delta_buckets: dict[float, float] = {}
+            delta_count = h_curr.total_count
+            delta_sum = h_curr.total_sum
+            if h_prev is not None and h_curr.total_count >= h_prev.total_count:
+                delta_count = h_curr.total_count - h_prev.total_count
+                delta_sum = max(0.0, h_curr.total_sum - h_prev.total_sum)
+                for bound, c_val in h_curr.buckets.items():
+                    delta_buckets[bound] = max(0.0, c_val - h_prev.buckets.get(bound, 0.0))
+            else:
+                delta_buckets = dict(h_curr.buckets)
+
+            use_buckets = delta_buckets if delta_count > 0 else h_curr.buckets
+            use_count = delta_count if delta_count > 0 else h_curr.total_count
+            use_sum = delta_sum if delta_count > 0 else h_curr.total_sum
+            if use_count <= 0:
+                continue
+            entry: dict[str, float] = {
+                "mean": round((use_sum / use_count) * scale, 3),
+                "count": round(use_count, 3),
+            }
+            for label, q in (("p50", 0.50), ("p99", 0.99)):
+                val = histogram_quantile(q, use_buckets)
+                if val is not None:
+                    entry[label] = round(val * scale, 3)
+            results[gkey] = entry
+        return results
 
     def commit(self, instance_id: str, curr: PromSnapshot) -> None:
         self._prev[instance_id] = curr

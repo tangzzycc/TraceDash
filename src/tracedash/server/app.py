@@ -114,6 +114,49 @@ class TraceDashState:
                         timestamp_ms=now_ms,
                     )
                 )
+            audio_rtf = snap.values.get("audio_rtf_p50") or snap.values.get("audio_rtf_mean")
+            if audio_rtf is not None and audio_rtf >= 1.0:
+                alerts.append(
+                    AlertItem(
+                        level="warning",
+                        code="AUDIO_RTF_HIGH",
+                        source=inst.id,
+                        message=(
+                            f"Instance '{inst.name}' audio RTF is "
+                            f"{audio_rtf:.2f} (>= 1.0 real-time SLO)."
+                        ),
+                        timestamp_ms=now_ms,
+                    )
+                )
+            underrun_p99 = snap.values.get("audio_underrun_ms_p99")
+            if underrun_p99 is not None and underrun_p99 > 100.0:
+                alerts.append(
+                    AlertItem(
+                        level="warning",
+                        code="AUDIO_UNDERRUN",
+                        source=inst.id,
+                        message=(
+                            f"Instance '{inst.name}' streaming audio underrun P99 "
+                            f"is {underrun_p99:.0f} ms."
+                        ),
+                        timestamp_ms=now_ms,
+                    )
+                )
+            for st_info in snap.extras.get("stages", []):
+                w_reqs = st_info.get("waiting_reqs") or 0
+                if w_reqs >= 4:
+                    alerts.append(
+                        AlertItem(
+                            level="warning",
+                            code="STAGE_QUEUE_BACKLOG",
+                            source=f"{inst.id}:stage_{st_info.get('stage')}",
+                            message=(
+                                f"Stage {st_info.get('stage')} ({st_info.get('stage_type')}) "
+                                f"has {int(w_reqs)} waiting requests."
+                            ),
+                            timestamp_ms=now_ms,
+                        )
+                    )
         return alerts
 
     async def register_initial_instances(self) -> None:

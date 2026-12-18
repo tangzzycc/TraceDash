@@ -32,7 +32,12 @@ from tracedash.core.profiler import (
     diff_trace_reports,
 )
 from tracedash.server.otlp import parse_otlp_json_payload
-from tracedash.server.proxy import run_streaming_chat, sse_chat_generator
+from tracedash.server.proxy import (
+    run_image_request,
+    run_speech_request,
+    run_streaming_chat,
+    sse_chat_generator,
+)
 
 if TYPE_CHECKING:
     from tracedash.server.app import TraceDashState
@@ -56,16 +61,34 @@ class ChatStreamBody(BaseModel):
     max_tokens: int = 128
     temperature: float = 0.0
     seed: int | None = 42
+    modalities: list[str] | None = None
+
+
+class OmniDiagnoseBody(BaseModel):
+    request_kind: Literal["speech", "image"] = "speech"
+    model: str
+    prompt: str
+    voice: str = "Vivian"
+    response_format: str = "wav"
+    image_size: str = "512x512"
+    num_inference_steps: int | None = None
 
 
 class ProfileRunBody(BaseModel):
     instance_id: str
     mode: Literal["isolated", "live_window"] = "isolated"
+    request_kind: Literal["chat", "speech", "image"] = "chat"
     model: str
-    messages: list[dict[str, Any]]
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    prompt: str = ""
     max_tokens: int = 128
     temperature: float = 0.0
     seed: int | None = 42
+    modalities: list[str] | None = None
+    voice: str = "Vivian"
+    response_format: str = "wav"
+    image_size: str = "512x512"
+    num_inference_steps: int | None = None
     delay_iterations: int = 0
     max_iterations: int = 64
     stages: list[int] | None = None
@@ -282,6 +305,7 @@ def build_router() -> APIRouter:
         if inst is None:
             raise HTTPException(status_code=404, detail="Instance not found")
         req_id = f"req_{uuid.uuid4().hex[:10]}"
+        extra_body = {"modalities": body.modalities} if body.modalities else None
         gen = sse_chat_generator(
             base_url=inst.base_url,
             client=st.client,
@@ -291,8 +315,45 @@ def build_router() -> APIRouter:
             max_tokens=body.max_tokens,
             temperature=body.temperature,
             seed=body.seed,
+            extra_body=extra_body,
         )
         return StreamingResponse(gen, media_type="text/event-stream")
+
+    @router.post("/api/instances/{instance_id}/omni/diagnose")
+    async def omni_diagnose(
+        instance_id: str,
+        body: OmniDiagnoseBody,
+        request: Request,
+    ) -> dict[str, Any]:
+        st = _state(request)
+        inst = st.store.get_instance(instance_id)
+        if inst is None:
+            raise HTTPException(status_code=404, detail="Instance not found")
+        req_id = f"req_{uuid.uuid4().hex[:10]}"
+        try:
+            if body.request_kind == "speech":
+                res = await run_speech_request(
+                    base_url=inst.base_url,
+                    client=st.client,
+                    request_id=req_id,
+                    model=body.model,
+                    text=body.prompt,
+                    voice=body.voice,
+                    response_format=body.response_format,
+                )
+            else:
+                res = await run_image_request(
+                    base_url=inst.base_url,
+                    client=st.client,
+                    request_id=req_id,
+                    model=body.model,
+                    prompt=body.prompt,
+                    size=body.image_size,
+                    num_inference_steps=body.num_inference_steps,
+                )
+            return res.model_dump()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     # -- On-demand Profiling & Offline Trace Lab --
 
@@ -311,22 +372,46 @@ def build_router() -> APIRouter:
         if adapter is None:
             raise HTTPException(status_code=400, detail="Unsupported engine type")
 
-        prompt_preview = ""
-        for msg in reversed(body.messages):
-            if msg.get("role") == "user":
-                prompt_preview = str(msg.get("content", ""))[:200]
-                break
+        prompt_preview = body.prompt[:200]
+        if not prompt_preview:
+            for msg in reversed(body.messages):
+                if msg.get("role") == "user":
+                    prompt_preview = str(msg.get("content", ""))[:200]
+                    break
 
         async def _exec(req_id: str):
+            if body.request_kind == "speech":
+                return await run_speech_request(
+                    base_url=inst.base_url,
+                    client=st.client,
+                    request_id=req_id,
+                    model=body.model,
+                    text=prompt_preview or "Hello from TraceDash.",
+                    voice=body.voice,
+                    response_format=body.response_format,
+                )
+            if body.request_kind == "image":
+                return await run_image_request(
+                    base_url=inst.base_url,
+                    client=st.client,
+                    request_id=req_id,
+                    model=body.model,
+                    prompt=prompt_preview or "A cinematic mountain sunrise.",
+                    size=body.image_size,
+                    num_inference_steps=body.num_inference_steps,
+                )
+            msgs = body.messages or [{"role": "user", "content": prompt_preview or "Hello"}]
+            extra_body = {"modalities": body.modalities} if body.modalities else None
             return await run_streaming_chat(
                 base_url=inst.base_url,
                 client=st.client,
                 request_id=req_id,
                 model=body.model,
-                messages=body.messages,
+                messages=msgs,
                 max_tokens=body.max_tokens,
                 temperature=body.temperature,
                 seed=body.seed,
+                extra_body=extra_body,
             )
 
         try:
@@ -359,11 +444,23 @@ def build_router() -> APIRouter:
         return [r.model_dump() for r in st.store.list_profile_runs(limit=limit)]
 
     @router.get("/api/profiles/{profile_id}")
-    async def get_profile(profile_id: str, request: Request) -> dict[str, Any]:
+    async def get_profile(
+        profile_id: str,
+        request: Request,
+        file: str | None = Query(default=None),
+    ) -> dict[str, Any]:
         st = _state(request)
         rec = st.store.get_profile_run(profile_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="Profile run not found")
+        payload = rec.model_dump()
+        if file:
+            for fpath in rec.trace_files:
+                p = Path(fpath)
+                if p.name == file and p.is_file():
+                    rep = await asyncio.to_thread(analyze_chrome_trace, p)
+                    payload["analysis"] = rep.model_dump()
+                    break
         hw_window: list[dict[str, Any]] = []
         if rec.started_ms and rec.finished_ms:
             hw_rows = st.store.query_hardware(
@@ -377,10 +474,23 @@ def build_router() -> APIRouter:
             else []
         )
         return {
-            **rec.model_dump(),
+            **payload,
             "hardware_window": hw_window,
             "otlp_spans": spans,
         }
+
+    @router.delete("/api/profiles/{profile_id}")
+    async def delete_profile(
+        profile_id: str,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        st = _state(request)
+        _check_auth(st, authorization)
+        deleted = st.store.delete_profile_run(profile_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Profile run not found")
+        return {"deleted": True, "profile_id": profile_id}
 
     @router.get("/api/profiles/{profile_id}/raw/{filename}")
     async def get_profile_raw_file(
@@ -399,13 +509,23 @@ def build_router() -> APIRouter:
         raise HTTPException(status_code=404, detail="Trace file not found for this profile")
 
     @router.get("/api/profiles/{profile_id}/timeline")
-    async def get_profile_timeline(profile_id: str, request: Request) -> dict[str, Any]:
+    async def get_profile_timeline(
+        profile_id: str,
+        request: Request,
+        file: str | None = Query(default=None),
+    ) -> dict[str, Any]:
         st = _state(request)
         rec = st.store.get_profile_run(profile_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="Profile run not found")
         target: Path | None = None
-        if rec.analysis is not None:
+        if file:
+            for fpath in rec.trace_files:
+                p = Path(fpath)
+                if p.name == file and p.is_file():
+                    target = p
+                    break
+        if target is None and rec.analysis is not None:
             for fpath in rec.trace_files:
                 p = Path(fpath)
                 if p.name == rec.analysis.trace_file and p.is_file():

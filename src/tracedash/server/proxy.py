@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import secrets
 import time
+import wave
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
@@ -148,6 +151,142 @@ async def run_streaming_chat(
     )
 
 
+async def run_speech_request(
+    *,
+    base_url: str,
+    client: httpx.AsyncClient,
+    request_id: str,
+    model: str,
+    text: str,
+    voice: str = "Vivian",
+    response_format: str = "wav",
+    sample_rate: int = 24000,
+) -> RequestTimingSummary:
+    """Call /v1/audio/speech on vLLM-Omni and measure Audio TTFP, duration, and RTF."""
+    _, traceparent = _make_traceparent()
+    headers = {
+        "X-Request-Id": request_id,
+        "traceparent": traceparent,
+        "Content-Type": "application/json",
+    }
+    body: dict[str, Any] = {
+        "model": model,
+        "input": text,
+        "voice": voice,
+        "response_format": response_format,
+    }
+    t_start = time.perf_counter()
+    first_chunk_t: float | None = None
+    buf = bytearray()
+    chunk_timestamps_ms: list[int] = []
+
+    async with client.stream(
+        "POST",
+        f"{base_url.rstrip('/')}/v1/audio/speech",
+        json=body,
+        headers=headers,
+        timeout=httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0),
+    ) as resp:
+        if resp.status_code != 200:
+            err_body = (await resp.aread()).decode("utf-8", errors="replace")[:500]
+            raise RuntimeError(f"Upstream HTTP {resp.status_code}: {err_body}")
+        content_type = resp.headers.get("content-type", f"audio/{response_format}")
+        async for chunk in resp.aiter_bytes():
+            if not chunk:
+                continue
+            if first_chunk_t is None:
+                first_chunk_t = time.perf_counter()
+            chunk_timestamps_ms.append(int(time.time() * 1000))
+            buf.extend(chunk)
+
+    e2e_s = max(1e-6, time.perf_counter() - t_start)
+    ttfp_ms = round((first_chunk_t - t_start) * 1000.0, 2) if first_chunk_t is not None else None
+    raw = bytes(buf)
+    audio_dur_s: float | None = None
+    if response_format == "wav" and len(raw) > 44:
+        try:
+            with wave.open(io.BytesIO(raw), "rb") as wf:
+                if wf.getframerate() > 0:
+                    audio_dur_s = round(wf.getnframes() / wf.getframerate(), 3)
+        except Exception:
+            audio_dur_s = None
+    elif response_format == "pcm" and len(raw) > 0:
+        audio_dur_s = round(len(raw) / (sample_rate * 2), 3)
+
+    audio_rtf = round(e2e_s / audio_dur_s, 3) if audio_dur_s and audio_dur_s > 0 else None
+    media_b64 = base64.b64encode(raw).decode("ascii") if 0 < len(raw) <= 4 * 1024 * 1024 else None
+    mime = "audio/wav" if response_format == "wav" else content_type.split(";")[0]
+
+    return RequestTimingSummary(
+        request_id=request_id,
+        model=model,
+        prompt_preview=text[:200],
+        ttft_ms=ttfp_ms,
+        e2e_ms=round(e2e_s * 1000.0, 2),
+        modality="audio",
+        audio_bytes=len(raw),
+        audio_duration_s=audio_dur_s,
+        audio_rtf=audio_rtf,
+        media_mime=mime if media_b64 else None,
+        media_base64=media_b64,
+        chunk_timestamps_ms=chunk_timestamps_ms,
+    )
+
+
+async def run_image_request(
+    *,
+    base_url: str,
+    client: httpx.AsyncClient,
+    request_id: str,
+    model: str,
+    prompt: str,
+    size: str = "512x512",
+    num_inference_steps: int | None = None,
+) -> RequestTimingSummary:
+    """Call /v1/images/generations on vLLM-Omni and return generation latency + preview."""
+    _, traceparent = _make_traceparent()
+    headers = {
+        "X-Request-Id": request_id,
+        "traceparent": traceparent,
+        "Content-Type": "application/json",
+    }
+    body: dict[str, Any] = {
+        "model": model,
+        "prompt": prompt,
+        "size": size,
+        "response_format": "b64_json",
+    }
+    if num_inference_steps is not None and num_inference_steps > 0:
+        body["num_inference_steps"] = num_inference_steps
+
+    t_start = time.perf_counter()
+    resp = await client.post(
+        f"{base_url.rstrip('/')}/v1/images/generations",
+        json=body,
+        headers=headers,
+        timeout=httpx.Timeout(connect=10.0, read=600.0, write=30.0, pool=10.0),
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Upstream HTTP {resp.status_code}: {resp.text[:500]}")
+    e2e_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+    payload = resp.json()
+    data_list = payload.get("data") or []
+    b64_img = data_list[0].get("b64_json") if data_list and isinstance(data_list[0], dict) else None
+    if b64_img and len(b64_img) > 6 * 1024 * 1024:
+        b64_img = None
+
+    return RequestTimingSummary(
+        request_id=request_id,
+        model=model,
+        prompt_preview=prompt[:200],
+        ttft_ms=e2e_ms,
+        e2e_ms=e2e_ms,
+        modality="image",
+        media_mime="image/png" if b64_img else None,
+        media_base64=b64_img,
+    )
+
+
 async def sse_chat_generator(
     *,
     base_url: str,
@@ -158,6 +297,7 @@ async def sse_chat_generator(
     max_tokens: int = 128,
     temperature: float = 0.0,
     seed: int | None = 42,
+    extra_body: dict[str, Any] | None = None,
 ) -> AsyncIterator[str]:
     """Yield SSE events (`token`, `summary`, `error`) for the interactive browser playground."""
     import asyncio
@@ -178,6 +318,7 @@ async def sse_chat_generator(
                 max_tokens=max_tokens,
                 temperature=temperature,
                 seed=seed,
+                extra_body=extra_body,
                 on_token=_on_token,
             )
             await queue.put(("summary", summary.model_dump()))

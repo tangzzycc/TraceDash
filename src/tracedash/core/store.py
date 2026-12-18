@@ -356,6 +356,12 @@ class TelemetryStore:
             )
             self._conn.commit()
 
+    def delete_profile_run(self, profile_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM profile_runs WHERE profile_id = ?", (profile_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
     def get_profile_run(self, profile_id: str) -> ProfileRunRecord | None:
         with self._lock:
             row = self._conn.execute(

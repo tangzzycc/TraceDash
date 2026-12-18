@@ -64,6 +64,7 @@ class NormalizedMetrics(BaseModel):
     values: dict[str, float] = Field(default_factory=dict)
     raw_counters: dict[str, float] = Field(default_factory=dict)
     models: list[str] = Field(default_factory=list)
+    extras: dict[str, Any] = Field(default_factory=dict)
     healthy: bool = True
     error: str | None = None
 
@@ -142,6 +143,12 @@ class RequestTimingSummary(BaseModel):
     tok_per_s: float | None = None
     itl_ms: list[float] = Field(default_factory=list)
     chunk_timestamps_ms: list[int] = Field(default_factory=list)
+    modality: str = "text"
+    audio_bytes: int | None = None
+    audio_duration_s: float | None = None
+    audio_rtf: float | None = None
+    media_mime: str | None = None
+    media_base64: str | None = None
     error: str | None = None
 
 

@@ -77,6 +77,14 @@
       </div>
       <form id="form-add-instance" class="form-stack">
         <label>
+          <span data-i18n="modal_engine_type">推理引擎类型</span>
+          <select name="engine_type">
+            <option value="auto" data-i18n="modal_engine_auto">自动识别 (Auto)</option>
+            <option value="vllm">vLLM（纯文本 / AR）</option>
+            <option value="vllm_omni">vLLM-Omni（多阶段 / 音频 / Diffusion / 全双工）</option>
+          </select>
+        </label>
+        <label>
           <span data-i18n="modal_base_url">服务地址 (Base URL)</span>
           <input type="url" name="base_url" placeholder="http://127.0.0.1:8000" required />
         </label>

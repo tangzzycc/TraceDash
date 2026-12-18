@@ -3,6 +3,8 @@ import { escapeHtml, fmtGiB } from "./charts.js";
 import { applyTheme, cycleTheme, getLang, getTheme, localizeAlert, t, toggleLang } from "./i18n.js";
 import { mountGuideView } from "./views/guide.js";
 import { mountHardwareView } from "./views/hardware.js";
+import { mountOmniOverview } from "./views/omni_overview.js";
+import { mountOmniProfiler } from "./views/omni_profiler.js";
 import { mountTraceLab } from "./views/trace_lab.js";
 import { mountVllmOverview } from "./views/vllm_overview.js";
 import { mountVllmProfiler } from "./views/vllm_profiler.js";
@@ -67,10 +69,10 @@ function renderInstancePicker() {
   } else {
     instanceSelectEl.disabled = false;
     instanceSelectEl.innerHTML = state.instances
-      .map(
-        (inst) =>
-          `<option value="${escapeHtml(inst.id)}" ${inst.id === state.selectedInstanceId ? "selected" : ""}>${escapeHtml(inst.name)}</option>`
-      )
+      .map((inst) => {
+        const prefix = inst.engine_type === "vllm_omni" ? "[Omni]" : "[vLLM]";
+        return `<option value="${escapeHtml(inst.id)}" ${inst.id === state.selectedInstanceId ? "selected" : ""}>${prefix} ${escapeHtml(inst.name)}</option>`;
+      })
       .join("");
     const cur = selectedInstance();
     const healthy = cur?.latest_metrics?.healthy ?? true;
@@ -134,18 +136,21 @@ function renderAlerts(alerts) {
   });
 }
 
-async function navigate(viewName) {
+async function navigate(viewName, viewOpts = {}) {
   if (state.activeViewHandle?.destroy) {
     state.activeViewHandle.destroy();
   }
   state.view = viewName;
   renderInstancePicker();
 
+  const curInst = selectedInstance();
+  const isOmni = curInst?.engine_type === "vllm_omni";
   const ctx = {
     range: state.range,
-    instance: selectedInstance(),
+    instance: curInst,
     navigate,
     reloadInstances,
+    ...viewOpts,
   };
 
   if (viewName === "hardware") {
@@ -153,9 +158,13 @@ async function navigate(viewName) {
   } else if (viewName === "trace_lab") {
     state.activeViewHandle = await mountTraceLab(viewContainer, ctx);
   } else if (viewName === "vllm_overview") {
-    state.activeViewHandle = await mountVllmOverview(viewContainer, ctx);
+    state.activeViewHandle = isOmni
+      ? await mountOmniOverview(viewContainer, ctx)
+      : await mountVllmOverview(viewContainer, ctx);
   } else if (viewName === "vllm_profiler") {
-    state.activeViewHandle = await mountVllmProfiler(viewContainer, ctx);
+    state.activeViewHandle = isOmni
+      ? await mountOmniProfiler(viewContainer, ctx)
+      : await mountVllmProfiler(viewContainer, ctx);
   } else if (viewName === "guide") {
     state.activeViewHandle = await mountGuideView(viewContainer, ctx);
   }
@@ -229,7 +238,7 @@ document.querySelector("#form-add-instance").addEventListener("submit", async (e
         base_url: String(fd.get("base_url") || "").trim(),
         name: String(fd.get("name") || "").trim() || null,
         profiler_dir: String(fd.get("profiler_dir") || "").trim(),
-        engine_type: "auto",
+        engine_type: String(fd.get("engine_type") || "auto"),
       }),
     });
     e.target.reset();

@@ -175,7 +175,12 @@ export async function mountTraceLab(root) {
                 <td class="num">${r.analysis.trace_span_ms.toFixed(2)}</td>
                 <td class="num">${r.analysis.gpu_busy_union_ms.toFixed(2)}</td>
                 <td class="num">${r.analysis.gpu_active_pct.toFixed(1)}%</td>
-                <td><button class="btn btn-secondary btn-xs" data-inspect="${escapeHtml(r.profile_id)}">${escapeHtml(t("lab_btn_open"))}</button></td>
+                <td>
+                  <div class="btn-row">
+                    <button class="btn btn-secondary btn-xs" data-inspect="${escapeHtml(r.profile_id)}">${escapeHtml(t("lab_btn_open"))}</button>
+                    <button class="btn btn-danger btn-xs" data-del-prof="${escapeHtml(r.profile_id)}">${escapeHtml(t("lab_btn_del"))}</button>
+                  </div>
+                </td>
               </tr>`
             )
             .join("")}
@@ -183,6 +188,12 @@ export async function mountTraceLab(root) {
       </table>`;
     listEl.querySelectorAll("[data-inspect]").forEach((btn) => {
       btn.addEventListener("click", () => inspectProfile(btn.dataset.inspect));
+    });
+    listEl.querySelectorAll("[data-del-prof]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await apiJson(`/api/profiles/${encodeURIComponent(btn.dataset.delProf)}`, { method: "DELETE" });
+        await refreshList(false);
+      });
     });
     if (autoOpen && runs.length && !viewer) {
       await inspectProfile(runs[0].profile_id);
