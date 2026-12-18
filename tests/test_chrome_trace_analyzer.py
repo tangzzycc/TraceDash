@@ -27,6 +27,8 @@ def test_kernel_classifier_covers_rocm_and_cuda() -> None:
     assert classify_kernel("triton_fused_snake_beta_fwd") == "Triton Custom"
     assert classify_kernel("at::native::vectorized_elementwise_kernel") == "Norm & Elementwise"
     assert classify_kernel("Memcpy DtoH", cat="gpu_memcpy") == "Memory Copy / Memset"
+    assert classify_kernel("__amd_rocclr_copyBuffer.kd") == "Memory Copy / Memset"
+    assert classify_kernel("_gemma_fused_add_rmsnorm_kernel.kd") == "Norm & Elementwise"
     assert classify_kernel("rcclKernel_AllReduce_RING_LL") == "Collective Comm"
 
 

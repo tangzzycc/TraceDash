@@ -23,7 +23,8 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "Memory Copy / Memset",
         re.compile(
-            r"^(memcpy|memset)|hipmemcpy|cudamemcpy|copy_kernel|cat_?kernel|index_select|"
+            r"^(memcpy|memset)|hipmemcpy|cudamemcpy|rocclr_copybuffer|rocclr_fillbuffer|"
+            r"copybuffer|fillbuffer|copy_kernel|cat_?kernel|index_select|"
             r"scatter_?kernel|gather_?kernel|transpose_?kernel|contiguous|fill_?kernel",
             re.I,
         ),
@@ -32,7 +33,7 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         "Attention",
         re.compile(
             r"flash_?attn|fmha|attn_fwd|attn_bwd|sdpa|paged_?attention|aotriton.*attn|"
-            r"fused_attention|xformers|flashinfer|mla_|short_kv",
+            r"fused_attention|xformers|flashinfer|mla_|short_kv|gdn_.*attn|chunk_gated_delta",
             re.I,
         ),
     ),
@@ -47,7 +48,7 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "GEMM / MatMul",
         re.compile(
-            r"cijk_|rocblas|cublas|cutlass|gemm|gemv|matmul|wvsplitk|wmma|mfma|"
+            r"cijk_|rocblas|cublas|cutlass|gemm(?!a)|gemv|matmul|wvsplitk|wmma|mfma|"
             r"bmm_|addmm|marlin|awq|gptq|fp8_scaled_mm|ck::tensor_operation.*gemm",
             re.I,
         ),
@@ -57,7 +58,7 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"triton_|_triton_|fused_snake|codec_nucleus|update_cnn_cache|"
             r"fused_qkv|fused_residual|rotary_embedding|reshape_and_cache|silu_and_mul|"
-            r"rms_norm_kernel|fused_add_rms_norm",
+            r"act_and_mul|rms_norm_kernel|fused_add_rms_norm",
             re.I,
         ),
     ),

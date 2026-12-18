@@ -58,6 +58,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     hw = sub.add_parser("hardware", help="Inspect detected local accelerators and host telemetry.")
     hw.add_argument("--json", action="store_true", dest="as_json", help="Print JSON output")
+
+    launch = sub.add_parser(
+        "launch",
+        help="Launch an inference server with ROCm GPU-kernel profiler spawn fix.",
+    )
+    launch.add_argument(
+        "cmd",
+        nargs=argparse.REMAINDER,
+        help="Command to execute (prefix with --, e.g. tracedash launch -- vllm serve ...)",
+    )
     return parser
 
 
@@ -117,6 +127,23 @@ def main(argv: list[str] | None = None) -> int:
         )
         app = create_app(settings)
         uvicorn.run(app, host=settings.host, port=settings.port)
+        return 0
+
+    if args.command == "launch":
+        import os
+
+        cmd = list(args.cmd)
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            parser.error("Provide a command after 'tracedash launch --', e.g. vllm serve ...")
+
+        hooks_dir = str(Path(__file__).resolve().parent / "hooks")
+        env = os.environ.copy()
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{hooks_dir}{os.pathsep}{prev_pp}" if prev_pp else hooks_dir
+        env["TRACEDASH_ROCM_SPAWN_FIX"] = "1"
+        os.execvpe(cmd[0], cmd, env)
         return 0
 
     return 1

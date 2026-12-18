@@ -16,10 +16,10 @@ const CONTENT = {
     steps: [
       {
         num: "01",
-        title: "启动带 Profiler 的 vLLM 服务",
-        desc: "为了让 TraceDash 在线一键抓取 PyTorch / GPU Kernel 时间轴，启动 vLLM 时开启 --profiler-config，指定本机可写目录即可。未开启时仍可正常监控运维指标与 GPU 遥测。",
-        code: `vllm serve /path/to/model --port 8000 \\
-  --profiler-config '{"profiler":"torch","torch_profiler_dir":"/tmp/tracedash_traces","torch_profiler_record_shapes":true}'`,
+        title: "启动带 Profiler 的 vLLM 服务（ROCm 推荐用 tracedash launch）",
+        desc: "启动 vLLM 时开启 --profiler-config 指定可写目录即可抓取时间轴。在 AMD ROCm 10+ 环境下，推荐使用 tracedash launch -- 启动，可自动修复多进程 spawn 继承 ROCPROFILER_REGISTER_LIBRARY 导致丢失 GPU Kernel 的问题。",
+        code: `tracedash launch -- vllm serve /path/to/model --port 8000 \\
+  --profiler-config '{"profiler":"torch","torch_profiler_dir":"/tmp/tracedash_traces","torch_profiler_record_shapes":true,"torch_profiler_with_stack":false,"ignore_frontend":true}'`,
       },
       {
         num: "02",
@@ -260,10 +260,10 @@ const CONTENT = {
     steps: [
       {
         num: "01",
-        title: "Start vLLM with Torch Profiler Enabled",
-        desc: "Pass --profiler-config pointing to a writable host directory so TraceDash can trigger live /start_profile → request → /stop_profile captures. Serving ops & GPU telemetry work even without it.",
-        code: `vllm serve /path/to/model --port 8000 \\
-  --profiler-config '{"profiler":"torch","torch_profiler_dir":"/tmp/tracedash_traces","torch_profiler_record_shapes":true}'`,
+        title: "Start vLLM with Profiler (use tracedash launch on ROCm)",
+        desc: "Pass --profiler-config pointing to a writable directory. On AMD ROCm 10+, wrapping with 'tracedash launch --' automatically clears parent-injected ROCPROFILER_REGISTER_LIBRARY before mp.spawn so EngineCore captures full GPU kernels.",
+        code: `tracedash launch -- vllm serve /path/to/model --port 8000 \\
+  --profiler-config '{"profiler":"torch","torch_profiler_dir":"/tmp/tracedash_traces","torch_profiler_record_shapes":true,"torch_profiler_with_stack":false,"ignore_frontend":true}'`,
       },
       {
         num: "02",
