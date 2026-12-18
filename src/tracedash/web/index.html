@@ -1,102 +1,95 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN" data-theme="obsidian">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>TraceDash — GPU &amp; vLLM Profiler</title>
+  <title>TraceDash · GPU 运维与算子时间轴分析</title>
   <link rel="stylesheet" href="/css/app.css" />
   <script src="/vendor/echarts.min.js"></script>
 </head>
 <body>
-  <div class="layout">
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="brand-mark">TD</div>
-        <div>
-          <div class="brand-title">TraceDash</div>
-          <div class="brand-sub">GPU Ops &amp; Kernel Trace</div>
+  <div class="app-shell">
+    <header class="navbar">
+      <div class="nav-left">
+        <a class="brand" href="#overview" id="brand-home">
+          <span class="brand-mark">TD</span>
+          <span class="brand-copy">
+            <span class="brand-title">TraceDash</span>
+            <span class="brand-sub" data-i18n="brand_sub">GPU 运维与算子追踪</span>
+          </span>
+        </a>
+
+        <div class="nav-divider"></div>
+
+        <div class="instance-picker">
+          <span id="inst-dot" class="dot dot-muted"></span>
+          <select id="instance-select" class="instance-select" aria-label="vLLM Instance"></select>
+          <button id="btn-add-instance" class="btn-icon-soft" title="添加 vLLM 服务">+</button>
         </div>
       </div>
 
-      <div class="nav-section">
-        <div class="nav-heading-row">
-          <span class="nav-heading">vLLM SERVERS</span>
-          <button id="btn-add-instance" class="btn-icon" title="Add vLLM server">+</button>
+      <nav class="nav-center" aria-label="Main navigation">
+        <div class="seg-nav">
+          <button class="seg-item active" data-view="vllm_overview" data-i18n="nav_overview">推理总览</button>
+          <button class="seg-item" data-view="vllm_profiler" data-i18n="nav_profiler">时间轴分析</button>
+          <button class="seg-item" data-view="hardware" data-i18n="nav_hardware">GPU 遥测</button>
+          <button class="seg-item" data-view="trace_lab" data-i18n="nav_lab">Trace 对比</button>
         </div>
-        <div id="instance-list" class="instance-list"></div>
-      </div>
+      </nav>
 
-      <div class="nav-section" id="vllm-subtabs" style="display:none;">
-        <div class="nav-heading">ENGINE VIEWS</div>
-        <button class="nav-item active" data-view="vllm_overview">
-          <span class="dot dot-green"></span>Overview
-        </button>
-        <button class="nav-item" data-view="vllm_profiler">
-          <span class="dot dot-amber"></span>Timeline Profiler
-        </button>
-      </div>
+      <div class="nav-right">
+        <div id="hw-strip" class="hw-capsule" title="GPU 实时状态">
+          <span class="muted">GPU…</span>
+        </div>
 
-      <div class="nav-section">
-        <div class="nav-heading">SYSTEM</div>
-        <button class="nav-item" data-view="hardware">
-          <span class="dot dot-cyan"></span>GPU Telemetry
-        </button>
-        <button class="nav-item" data-view="trace_lab">
-          <span class="dot dot-purple"></span>Trace Lab &amp; Diff
-        </button>
-      </div>
+        <select id="range-select" class="pill-select" title="时间窗口">
+          <option value="5m">5m</option>
+          <option value="15m" selected>15m</option>
+          <option value="1h">1h</option>
+          <option value="6h">6h</option>
+        </select>
 
-      <div class="sidebar-footer">
-        <div class="ws-pill">
+        <button id="btn-theme" class="pill-btn" title="切换界面主题">
+          <span class="theme-swatch"></span>
+          <span id="theme-label">极曜黑</span>
+        </button>
+
+        <button id="btn-lang" class="pill-btn pill-mono" title="切换中 / EN">中 / EN</button>
+
+        <div class="ws-chip" title="WebSocket 实时推送">
           <span id="ws-dot" class="dot dot-muted"></span>
-          <span id="ws-label">Connecting</span>
+          <span id="ws-label">连接中</span>
         </div>
-        <span>v0.1</span>
       </div>
-    </aside>
+    </header>
 
-    <main class="main">
-      <header class="topbar">
-        <div id="hw-strip" class="hw-strip">
-          <span class="muted">Connecting to GPU telemetry...</span>
-        </div>
-        <div class="btn-row">
-          <select id="range-select" class="select-sm" title="Time window">
-            <option value="5m">5m</option>
-            <option value="15m" selected>15m</option>
-            <option value="1h">1h</option>
-            <option value="6h">6h</option>
-          </select>
-        </div>
-      </header>
+    <div id="alert-bar" class="alert-strip" style="display:none;"></div>
 
-      <div id="alert-bar" class="alert-bar" style="display:none;"></div>
-      <section id="view-container" class="view-container"></section>
-    </main>
+    <main id="view-container" class="workspace"></main>
   </div>
 
   <div id="modal-add" class="modal-backdrop" style="display:none;">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Register vLLM Server</h3>
-        <button id="btn-close-modal" class="btn-icon">&times;</button>
+        <h3 data-i18n="modal_add_title">添加 vLLM 服务实例</h3>
+        <button id="btn-close-modal" class="btn-icon-soft">&times;</button>
       </div>
       <form id="form-add-instance" class="form-stack">
         <label>
-          <span>Server Base URL</span>
+          <span data-i18n="modal_base_url">服务地址 (Base URL)</span>
           <input type="url" name="base_url" placeholder="http://127.0.0.1:8000" required />
         </label>
         <label>
-          <span>Display Name (optional)</span>
+          <span data-i18n="modal_display_name">显示名称（可选）</span>
           <input type="text" name="name" placeholder="vLLM Qwen3.5-4B" />
         </label>
         <label>
-          <span>torch_profiler_dir (optional)</span>
+          <span data-i18n="modal_prof_dir">Torch Profiler 目录（用于时间轴采样）</span>
           <input type="text" name="profiler_dir" placeholder="/tmp/tracedash_traces" />
         </label>
         <div class="modal-actions">
-          <button type="button" id="btn-cancel-modal" class="btn btn-secondary">Cancel</button>
-          <button type="submit" class="btn btn-primary">Add</button>
+          <button type="button" id="btn-cancel-modal" class="btn btn-secondary" data-i18n="modal_cancel">取消</button>
+          <button type="submit" class="btn btn-primary" data-i18n="modal_register">连接实例</button>
         </div>
       </form>
     </div>

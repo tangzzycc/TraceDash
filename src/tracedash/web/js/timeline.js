@@ -1,35 +1,56 @@
 /**
  * Native 60fps HiDPI Canvas Perfetto-style Timeline Viewer.
  * Supports wheel/WASD zoom & pan, minimap scrubbing, Shift+drag range measure,
- * live search highlight, category filtering, hover crosshair tooltip, and click inspector.
+ * live search highlight, category filtering, theme sync, Maple Mono rendering,
+ * hover crosshair tooltip, and click inspector.
  */
+import { t } from "./i18n.js";
 
 export const CATEGORY_COLORS = {
-  "GEMM / MatMul": "#3b82f6",
-  Attention: "#8b5cf6",
-  Convolution: "#f97316",
-  "Triton Custom": "#06b6d4",
-  "Norm & Elementwise": "#10b981",
+  "GEMM / MatMul": "#38bdf8",
+  Attention: "#a78bfa",
+  Convolution: "#fb923c",
+  "Triton Custom": "#22d3ee",
+  "Norm & Elementwise": "#34d399",
   "Memory Copy / Memset": "#64748b",
-  "Collective Comm": "#ef4444",
-  "Host Sync": "#eab308",
-  Annotation: "#ec4899",
-  "CPU Op": "#2563eb",
-  Other: "#475569",
+  "Collective Comm": "#fb7185",
+  "Host Sync": "#fbbf24",
+  Annotation: "#f472b6",
+  "CPU Op": "#3b82f6",
+  Other: "#64748b",
 };
 
 const CPU_DEPTH_PALETTE = [
-  "#2563eb",
   "#0284c7",
+  "#2563eb",
   "#0d9488",
   "#059669",
   "#4f46e5",
   "#7c3aed",
   "#0891b2",
-  "#3b82f6",
-  "#14b8a6",
+  "#38bdf8",
+  "#10b981",
   "#6366f1",
 ];
+
+function getTimelineTheme() {
+  const cs = getComputedStyle(document.documentElement);
+  const v = (name, fb) => cs.getPropertyValue(name).trim() || fb;
+  return {
+    bg: v("--tl-bg", "#0b0b0f"),
+    rulerBg: v("--tl-ruler-bg", "#131319"),
+    labelBg: v("--tl-label-bg", "#121218"),
+    divider: v("--tl-divider", "rgba(255,255,255,0.08)"),
+    grid: v("--tl-grid", "rgba(255,255,255,0.05)"),
+    text: v("--text", "#f4f4f6"),
+    muted: v("--muted", "#8b8b99"),
+    accent: v("--accent", "#38bdf8"),
+    green: v("--green", "#34d399"),
+    sliceText: v("--tl-slice-text", "#f8fafc"),
+    fontMono: v("--font-mono", '"Maple Mono", monospace'),
+    fontSans: v("--font-sans", '"Maple Mono", sans-serif'),
+  };
+}
 
 function fmtTimeUs(us) {
   if (Math.abs(us) >= 1_000_000) return `${(us / 1_000_000).toFixed(3)} s`;
@@ -51,7 +72,7 @@ function colorFor(cat, kind, depth) {
   if (cat === "CPU Op" || (kind === "cpu" && !CATEGORY_COLORS[cat])) {
     return CPU_DEPTH_PALETTE[depth % CPU_DEPTH_PALETTE.length];
   }
-  return CATEGORY_COLORS[cat] || "#475569";
+  return CATEGORY_COLORS[cat] || "#64748b";
 }
 
 function esc(s) {
@@ -62,12 +83,22 @@ function esc(s) {
     .replaceAll('"', "&quot;");
 }
 
+function fillSliceRect(ctx, x, y, w, h) {
+  if (w >= 6 && typeof ctx.roundRect === "function") {
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, 3);
+    ctx.fill();
+  } else {
+    ctx.fillRect(x, y, w, h);
+  }
+}
+
 export class TraceTimelineViewer {
   constructor(container, data) {
     this.container = container;
     this.data = data;
     this.strings = data.strings || [];
-    this.tracks = (data.tracks || []).map((t) => ({ ...t, collapsed: false }));
+    this.tracks = (data.tracks || []).map((tItem) => ({ ...tItem, collapsed: false }));
     this.idleGaps = data.idle_gaps || [];
     this.minimap = data.minimap || [];
     this.hwTrack = data.hardware_track || [];
@@ -75,9 +106,9 @@ export class TraceTimelineViewer {
 
     this.viewStart = 0;
     this.viewEnd = this.durationUs;
-    this.labelWidth = 172;
-    this.rulerHeight = 26;
-    this.rowHeight = 20;
+    this.labelWidth = 180;
+    this.rulerHeight = 28;
+    this.rowHeight = 21;
     this.rowGap = 2;
     this.trackPad = 8;
 
@@ -88,7 +119,7 @@ export class TraceTimelineViewer {
     this.searchMatches = [];
     this.searchIdx = -1;
     this.hiddenCategories = new Set();
-    this.measureRange = null; // [usA, usB]
+    this.measureRange = null;
 
     this.dragging = false;
     this.measuring = false;
@@ -131,38 +162,38 @@ export class TraceTimelineViewer {
   _mountDom() {
     const legendChips = this.categoriesPresent
       .map((cat) => {
-        const col = CATEGORY_COLORS[cat] || "#3b82f6";
+        const col = CATEGORY_COLORS[cat] || "#38bdf8";
         return `<button class="tl-chip active" data-cat="${esc(cat)}"><span class="tl-swatch" style="background:${col};"></span>${esc(cat)}</button>`;
       })
       .join("");
 
     const modeBadge = this.data.has_gpu_events
-      ? `<span class="badge badge-green">GPU + CPU Timeline</span>`
-      : `<span class="badge badge-amber">CPU Operator Flame Timeline</span>`;
+      ? `<span class="badge badge-green">${esc(t("tl_mode_gpu"))}</span>`
+      : `<span class="badge badge-amber">${esc(t("tl_mode_cpu"))}</span>`;
 
     this.container.innerHTML = `
       <div class="tl-shell">
         <div class="tl-toolbar">
           <div class="tl-toolbar-left">
             ${modeBadge}
-            <span class="tl-meta-text">${esc(this.data.trace_file)} · Total ${fmtTimeUs(this.durationUs)}</span>
+            <span class="tl-meta-text">${esc(this.data.trace_file)} · ${esc(t("tl_total"))} ${fmtTimeUs(this.durationUs)}</span>
           </div>
           <div class="tl-toolbar-right">
             <div class="tl-search-wrap">
-              <input type="text" class="tl-search" placeholder="Search kernel or op (e.g. gemm, attn)..." />
+              <input type="text" class="tl-search" placeholder="${esc(t("tl_search_ph"))}" />
               <span class="tl-search-count muted"></span>
-              <button class="btn-icon tl-prev" title="Previous match">&lsaquo;</button>
-              <button class="btn-icon tl-next" title="Next match">&rsaquo;</button>
+              <button class="btn-icon-soft tl-prev" title="${esc(t("tl_prev"))}">&lsaquo;</button>
+              <button class="btn-icon-soft tl-next" title="${esc(t("tl_next"))}">&rsaquo;</button>
             </div>
-            <button class="btn btn-secondary btn-xs tl-zoom-in" title="Zoom In (W)">+</button>
-            <button class="btn btn-secondary btn-xs tl-zoom-out" title="Zoom Out (S)">&minus;</button>
-            <button class="btn btn-secondary btn-xs tl-fit" title="Reset View (F)">Fit</button>
+            <button class="btn btn-secondary btn-xs tl-zoom-in" title="${esc(t("tl_zoom_in"))}">+</button>
+            <button class="btn btn-secondary btn-xs tl-zoom-out" title="${esc(t("tl_zoom_out"))}">&minus;</button>
+            <button class="btn btn-secondary btn-xs tl-fit" title="${esc(t("tl_fit"))}">${esc(t("tl_fit"))}</button>
           </div>
         </div>
 
         <div class="tl-legend-row">
           <div class="tl-chips">${legendChips}</div>
-          <div class="tl-hints">Wheel: Zoom · Drag: Pan · Shift+Drag: Measure · W/A/S/D · F: Fit</div>
+          <div class="tl-hints">${esc(t("tl_hints"))}</div>
         </div>
 
         <div class="tl-minimap-wrap">
@@ -175,7 +206,7 @@ export class TraceTimelineViewer {
         </div>
 
         <div class="tl-inspector">
-          <span class="muted">Click any slice to inspect exact timing, tensor shapes, and aggregate impact. Shift+drag on the timeline to measure an interval.</span>
+          <span class="muted">${esc(t("tl_insp_empty"))}</span>
         </div>
       </div>
     `;
@@ -210,6 +241,11 @@ export class TraceTimelineViewer {
     this._onResize = () => this.render();
     window.addEventListener("resize", this._onResize);
 
+    if (typeof ResizeObserver !== "undefined") {
+      this._ro = new ResizeObserver(() => this.render());
+      this._ro.observe(this.canvasWrap);
+    }
+
     this.container.querySelector(".tl-zoom-in").addEventListener("click", () => this.zoom(0.55));
     this.container.querySelector(".tl-zoom-out").addEventListener("click", () => this.zoom(1.8));
     this.container.querySelector(".tl-fit").addEventListener("click", () => this.fit());
@@ -232,7 +268,6 @@ export class TraceTimelineViewer {
     this.container.querySelector(".tl-prev").addEventListener("click", () => this._stepSearch(-1));
     this.container.querySelector(".tl-next").addEventListener("click", () => this._stepSearch(1));
 
-    // Wheel zoom anchored at pointer X
     this.canvas.addEventListener(
       "wheel",
       (e) => {
@@ -252,7 +287,6 @@ export class TraceTimelineViewer {
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
 
-      // Toggle collapse if clicking track label column
       if (x < this.labelWidth && y >= this.rulerHeight) {
         const hit = this.trackLayouts.find((l) => y >= l.y && y <= l.y + l.height);
         if (hit && hit.track.kind !== "hw") {
@@ -313,7 +347,6 @@ export class TraceTimelineViewer {
         return;
       }
 
-      // Hover hit-test inside canvas
       if (x >= this.labelWidth && x <= rect.width && y >= this.rulerHeight && y <= rect.height) {
         this.hoverX = x;
         const hit = this._hitTest(x, y, rect.width);
@@ -351,7 +384,6 @@ export class TraceTimelineViewer {
     window.addEventListener("mousemove", this._onMouseMove);
     window.addEventListener("mouseup", this._onMouseUp);
 
-    // Minimap click/drag scrubbing
     let mmDrag = false;
     const scrubMinimap = (e) => {
       const rect = this.minimapCanvas.getBoundingClientRect();
@@ -385,21 +417,15 @@ export class TraceTimelineViewer {
     window.addEventListener("mousemove", this._onMmMove);
     window.addEventListener("mouseup", this._onMmUp);
 
-    // Perfetto-style WASD + F keyboard shortcuts
     this._onKeyDown = (e) => {
       if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
       const span = this.viewEnd - this.viewStart;
-      if (e.key === "w" || e.key === "W") {
-        this.zoom(0.65);
-      } else if (e.key === "s" || e.key === "S") {
-        this.zoom(1.5);
-      } else if (e.key === "a" || e.key === "A") {
-        this._pan(-span * 0.25);
-      } else if (e.key === "d" || e.key === "D") {
-        this._pan(span * 0.25);
-      } else if (e.key === "f" || e.key === "F") {
-        this.fit();
-      } else if (e.key === "Escape") {
+      if (e.key === "w" || e.key === "W") this.zoom(0.65);
+      else if (e.key === "s" || e.key === "S") this.zoom(1.5);
+      else if (e.key === "a" || e.key === "A") this._pan(-span * 0.25);
+      else if (e.key === "d" || e.key === "D") this._pan(span * 0.25);
+      else if (e.key === "f" || e.key === "F") this.fit();
+      else if (e.key === "Escape") {
         this.selectedEvent = null;
         this.measureRange = null;
         this._renderInspector();
@@ -410,6 +436,7 @@ export class TraceTimelineViewer {
   }
 
   destroy() {
+    if (this._ro) this._ro.disconnect();
     window.removeEventListener("resize", this._onResize);
     window.removeEventListener("mousemove", this._onMouseMove);
     window.removeEventListener("mouseup", this._onMouseUp);
@@ -488,9 +515,7 @@ export class TraceTimelineViewer {
       for (const ev of track.events) {
         const name = this.strings[ev[2]];
         if (name === targetName || name.toLowerCase().includes(q)) {
-          if (!best || ev[1] > best.ev[1]) {
-            best = { track, ev };
-          }
+          if (!best || ev[1] > best.ev[1]) best = { track, ev };
         }
       }
     }
@@ -543,7 +568,6 @@ export class TraceTimelineViewer {
     const row = Math.floor((y - layout.y - this.trackPad) / (this.rowHeight + this.rowGap));
     if (row < 0) return null;
 
-    // Allow 2px hit tolerance for very narrow microsecond slices
     const tolUs = (2 / plotW) * (this.viewEnd - this.viewStart);
     for (const ev of layout.track.events) {
       const depth = layout.track.collapsed ? 0 : ev[5];
@@ -569,10 +593,10 @@ export class TraceTimelineViewer {
     this.tooltipEl.innerHTML = `
       <div class="tl-tt-name">${esc(name)}</div>
       <div class="tl-tt-row"><span>${esc(cat)}</span><strong>${fmtTimeUs(durUs)}</strong></div>
-      <div class="tl-tt-row muted"><span>Start +${fmtTimeUs(startUs)}</span><span>${esc(hit.track.label)}</span></div>
+      <div class="tl-tt-row muted"><span>${esc(t("tl_start_prefix"))} +${fmtTimeUs(startUs)}</span><span>${esc(hit.track.label)}</span></div>
       ${detail ? `<div class="tl-tt-detail">${esc(detail)}</div>` : ""}
     `;
-    const left = x + 14 + 280 > canvasWidth ? Math.max(8, x - 294) : x + 14;
+    const left = x + 16 + 300 > canvasWidth ? Math.max(8, x - 314) : x + 16;
     const top = Math.max(8, y - 10);
     this.tooltipEl.style.left = `${left}px`;
     this.tooltipEl.style.top = `${top}px`;
@@ -591,16 +615,16 @@ export class TraceTimelineViewer {
     }
     this.inspectorEl.innerHTML = `
       <div class="tl-insp-grid">
-        <div><span class="muted">Selection</span><strong>+${fmtTimeUs(lo)} → +${fmtTimeUs(hi)}</strong></div>
-        <div><span class="muted">Interval Δt</span><strong style="color:var(--accent);">${fmtTimeUs(dt)}</strong></div>
-        <div><span class="muted">Overlapping Slices</span><strong>${count}</strong></div>
+        <div><span class="muted">${esc(t("tl_sel_range"))}</span><strong class="mono">+${fmtTimeUs(lo)} → +${fmtTimeUs(hi)}</strong></div>
+        <div><span class="muted">${esc(t("tl_sel_dt"))}</span><strong class="mono" style="color:var(--accent);">${fmtTimeUs(dt)}</strong></div>
+        <div><span class="muted">${esc(t("tl_sel_slices"))}</span><strong class="mono">${count}</strong></div>
       </div>
     `;
   }
 
   _renderInspector() {
     if (!this.selectedEvent) {
-      this.inspectorEl.innerHTML = `<span class="muted">Click any slice to inspect exact timing, tensor shapes, and aggregate impact. Shift+drag on the timeline to measure an interval.</span>`;
+      this.inspectorEl.innerHTML = `<span class="muted">${esc(t("tl_insp_empty"))}</span>`;
       return;
     }
     const { track, ev } = this.selectedEvent;
@@ -619,23 +643,24 @@ export class TraceTimelineViewer {
         <span class="muted">${esc(track.label)}</span>
       </div>
       <div class="tl-insp-grid">
-        <div><span class="muted">Duration</span><strong>${fmtTimeUs(durUs)}</strong></div>
-        <div><span class="muted">Start / End</span><strong class="mono">+${fmtTimeUs(startUs)} / +${fmtTimeUs(startUs + durUs)}</strong></div>
-        ${agg ? `<div><span class="muted">All Calls in Trace</span><strong>${agg.count} calls · ${fmtTimeUs(agg.totalUs)} total</strong></div>` : ""}
-        ${detail ? `<div><span class="muted">Details / Shapes</span><strong class="mono">${esc(detail)}</strong></div>` : ""}
+        <div><span class="muted">${esc(t("tl_dur"))}</span><strong class="mono">${fmtTimeUs(durUs)}</strong></div>
+        <div><span class="muted">${esc(t("tl_start_end"))}</span><strong class="mono">+${fmtTimeUs(startUs)} / +${fmtTimeUs(startUs + durUs)}</strong></div>
+        ${agg ? `<div><span class="muted">${esc(t("tl_all_calls"))}</span><strong class="mono">${agg.count} ${esc(t("tl_calls_unit"))} ${fmtTimeUs(agg.totalUs)}</strong></div>` : ""}
+        ${detail ? `<div><span class="muted">${esc(t("tl_details"))}</span><strong class="mono">${esc(detail)}</strong></div>` : ""}
       </div>
     `;
   }
 
   render() {
     this._computeLayout();
-    this._renderMinimap();
-    this._renderMainCanvas();
+    const th = getTimelineTheme();
+    this._renderMinimap(th);
+    this._renderMainCanvas(th);
   }
 
-  _renderMinimap() {
+  _renderMinimap(th) {
     const dpr = window.devicePixelRatio || 1;
-    const w = this.minimapCanvas.parentElement.clientWidth || 600;
+    const w = this.minimapCanvas.parentElement?.clientWidth || 600;
     const h = 34;
     this.minimapCanvas.width = Math.floor(w * dpr);
     this.minimapCanvas.height = Math.floor(h * dpr);
@@ -644,7 +669,7 @@ export class TraceTimelineViewer {
 
     const ctx = this.minimapCanvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = "#0d1117";
+    ctx.fillStyle = th.bg;
     ctx.fillRect(0, 0, w, h);
 
     if (this.minimap.length) {
@@ -652,22 +677,22 @@ export class TraceTimelineViewer {
       ctx.fillStyle = "rgba(56, 189, 248, 0.45)";
       for (let i = 0; i < this.minimap.length; i++) {
         const bh = Math.max(1, (this.minimap[i] / 100) * (h - 6));
-        ctx.fillRect(i * bw, h - bh, Math.max(1, bw - 0.5), bh);
+        ctx.fillRect(i * bw, h - bh, Math.max(1, bw - 0.6), bh);
       }
     }
 
     const x0 = (this.viewStart / this.durationUs) * w;
     const x1 = (this.viewEnd / this.durationUs) * w;
-    ctx.fillStyle = "rgba(0, 0, 0, 0.55)";
+    ctx.fillStyle = "rgba(0, 0, 0, 0.42)";
     ctx.fillRect(0, 0, x0, h);
     ctx.fillRect(x1, 0, w - x1, h);
 
-    ctx.strokeStyle = "#58a6ff";
-    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = th.accent;
+    ctx.lineWidth = 1.6;
     ctx.strokeRect(x0 + 0.5, 1, Math.max(4, x1 - x0 - 1), h - 2);
   }
 
-  _renderMainCanvas() {
+  _renderMainCanvas(th) {
     const dpr = window.devicePixelRatio || 1;
     const w = this.canvasWrap.clientWidth || 800;
     const h = this.totalHeight;
@@ -678,84 +703,80 @@ export class TraceTimelineViewer {
 
     const ctx = this.canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = "#0d1117";
+    ctx.fillStyle = th.bg;
     ctx.fillRect(0, 0, w, h);
 
     const plotW = Math.max(1, w - this.labelWidth);
     const spanUs = Math.max(1e-6, this.viewEnd - this.viewStart);
 
-    // 1. Time Ruler + Vertical Grid Lines
-    ctx.fillStyle = "#161b22";
+    // 1. Time Ruler + Grid Lines
+    ctx.fillStyle = th.rulerBg;
     ctx.fillRect(0, 0, w, this.rulerHeight);
-    ctx.strokeStyle = "#21262d";
+    ctx.strokeStyle = th.divider;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(0, this.rulerHeight - 0.5);
     ctx.lineTo(w, this.rulerHeight - 0.5);
     ctx.stroke();
 
-    const targetTicks = Math.max(3, Math.floor(plotW / 105));
+    const targetTicks = Math.max(4, Math.floor(plotW / 120));
     const stepUs = niceStep(spanUs / targetTicks);
     const firstTick = Math.ceil(this.viewStart / stepUs) * stepUs;
-    ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.font = `11px ${th.fontMono}`;
     ctx.textBaseline = "middle";
-    for (let t = firstTick; t <= this.viewEnd; t += stepUs) {
-      const x = Math.round(this._usToX(t, plotW)) + 0.5;
+    for (let tUs = firstTick; tUs <= this.viewEnd; tUs += stepUs) {
+      const x = Math.round(this._usToX(tUs, plotW)) + 0.5;
       if (x < this.labelWidth + 4 || x > w - 12) continue;
-      ctx.strokeStyle = "rgba(48, 54, 61, 0.55)";
+      ctx.strokeStyle = th.grid;
       ctx.beginPath();
       ctx.moveTo(x, this.rulerHeight);
       ctx.lineTo(x, h);
       ctx.stroke();
 
-      ctx.strokeStyle = "#484f58";
+      ctx.strokeStyle = th.muted;
       ctx.beginPath();
       ctx.moveTo(x, this.rulerHeight - 6);
       ctx.lineTo(x, this.rulerHeight);
       ctx.stroke();
 
-      ctx.fillStyle = "#8b949e";
-      ctx.fillText(`+${fmtTimeUs(t)}`, x + 4, this.rulerHeight / 2);
+      ctx.fillStyle = th.muted;
+      ctx.fillText(`+${fmtTimeUs(tUs)}`, x + 5, this.rulerHeight / 2);
     }
 
     // 2. Render Tracks
     for (const layout of this.trackLayouts) {
       const { track, y, height } = layout;
 
-      // Track bottom divider
-      ctx.strokeStyle = "#21262d";
+      ctx.strokeStyle = th.divider;
       ctx.beginPath();
       ctx.moveTo(0, y + height + 0.5);
       ctx.lineTo(w, y + height + 0.5);
       ctx.stroke();
 
-      // GPU Idle Gaps overlay on GPU tracks
       if (track.kind === "gpu" && this.idleGaps.length) {
-        ctx.fillStyle = "rgba(248, 81, 73, 0.14)";
+        ctx.fillStyle = "rgba(251, 113, 133, 0.14)";
         for (const [gStart, gDur] of this.idleGaps) {
           if (gStart + gDur < this.viewStart || gStart > this.viewEnd) continue;
           const gx0 = Math.max(this.labelWidth, this._usToX(gStart, plotW));
           const gx1 = Math.min(w, this._usToX(gStart + gDur, plotW));
           if (gx1 > gx0) {
             ctx.fillRect(gx0, y, gx1 - gx0, height);
-            ctx.fillStyle = "rgba(248, 81, 73, 0.65)";
+            ctx.fillStyle = "rgba(251, 113, 133, 0.7)";
             ctx.fillRect(gx0, y, gx1 - gx0, 2);
-            ctx.fillStyle = "rgba(248, 81, 73, 0.14)";
+            ctx.fillStyle = "rgba(251, 113, 133, 0.14)";
           }
         }
       }
 
-      // Hardware waveform track
       if (track.kind === "hw") {
-        this._renderHardwareTrack(ctx, y, height, plotW);
+        this._renderHardwareTrack(ctx, y, height, plotW, th);
       } else {
-        // Clip plot region so slices never bleed into left label column
         ctx.save();
         ctx.beginPath();
         ctx.rect(this.labelWidth, y, plotW, height);
         ctx.clip();
 
-        ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ctx.font = `11px ${th.fontMono}`;
         ctx.textBaseline = "middle";
 
         for (const ev of track.events) {
@@ -774,29 +795,29 @@ export class TraceTimelineViewer {
           const isMatch = !this.searchQuery || name.toLowerCase().includes(this.searchQuery);
           const isSel = this.selectedEvent && this.selectedEvent.ev === ev;
 
-          ctx.globalAlpha = isMatch ? 0.94 : 0.18;
+          ctx.globalAlpha = isMatch ? 0.93 : 0.16;
           ctx.fillStyle = colorFor(cat, track.kind, depth);
-          ctx.fillRect(x0, ry, bw, this.rowHeight);
+          fillSliceRect(ctx, x0, ry, bw, this.rowHeight);
 
           if (isSel) {
             ctx.globalAlpha = 1;
-            ctx.strokeStyle = "#ffffff";
+            ctx.strokeStyle = th.text;
             ctx.lineWidth = 1.8;
             ctx.strokeRect(x0 + 0.5, ry + 0.5, Math.max(2, bw - 1), this.rowHeight - 1);
           } else if (this.searchQuery && isMatch) {
             ctx.globalAlpha = 1;
             ctx.strokeStyle = "#fbbf24";
-            ctx.lineWidth = 1.2;
+            ctx.lineWidth = 1.3;
             ctx.strokeRect(x0 + 0.5, ry + 0.5, Math.max(2, bw - 1), this.rowHeight - 1);
           }
 
-          if (bw >= 34) {
-            ctx.globalAlpha = isMatch ? 0.96 : 0.25;
-            ctx.fillStyle = "#f8fafc";
-            const maxChars = Math.floor((bw - 8) / 6.6);
+          if (bw >= 36) {
+            ctx.globalAlpha = isMatch ? 0.98 : 0.25;
+            ctx.fillStyle = th.sliceText;
+            const maxChars = Math.floor((bw - 10) / 6.7);
             if (maxChars >= 3) {
               const label = name.length > maxChars ? `${name.slice(0, maxChars - 1)}…` : name;
-              ctx.fillText(label, x0 + 4, ry + this.rowHeight / 2);
+              ctx.fillText(label, x0 + 5, ry + this.rowHeight / 2);
             }
           }
         }
@@ -804,31 +825,31 @@ export class TraceTimelineViewer {
       }
 
       // Left fixed Track Label Column
-      ctx.fillStyle = "#161b22";
+      ctx.fillStyle = th.labelBg;
       ctx.fillRect(0, y, this.labelWidth, height);
-      ctx.strokeStyle = "#30363d";
+      ctx.strokeStyle = th.divider;
       ctx.beginPath();
       ctx.moveTo(this.labelWidth - 0.5, y);
       ctx.lineTo(this.labelWidth - 0.5, y + height);
       ctx.stroke();
 
-      ctx.fillStyle = "#e6edf3";
-      ctx.font = "600 12px -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif";
+      ctx.fillStyle = th.text;
+      ctx.font = `600 12px ${th.fontSans}`;
       ctx.textBaseline = "top";
       const prefix = track.kind === "hw" ? "" : track.collapsed ? "▸ " : "▾ ";
-      ctx.fillText(`${prefix}${track.label}`, 10, y + 8);
+      ctx.fillText(`${prefix}${track.label}`, 11, y + 8);
       if (track.shown != null) {
-        ctx.fillStyle = "#7d8590";
-        ctx.font = "10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-        ctx.fillText(`${track.shown} / ${track.total_raw}`, 10, y + 25);
+        ctx.fillStyle = th.muted;
+        ctx.font = `10.5px ${th.fontMono}`;
+        ctx.fillText(`${track.shown} / ${track.total_raw}`, 11, y + 26);
       }
     }
 
     // Ruler corner cell
-    ctx.fillStyle = "#161b22";
+    ctx.fillStyle = th.rulerBg;
     ctx.fillRect(0, 0, this.labelWidth, this.rulerHeight - 1);
-    ctx.fillStyle = "#7d8590";
-    ctx.font = "600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = th.muted;
+    ctx.font = `600 10.5px ${th.fontMono}`;
     ctx.textBaseline = "middle";
     ctx.fillText("TRACKS", 12, this.rulerHeight / 2);
 
@@ -838,10 +859,10 @@ export class TraceTimelineViewer {
       const hi = Math.max(this.measureRange[0], this.measureRange[1]);
       const x0 = Math.max(this.labelWidth, this._usToX(lo, plotW));
       const x1 = Math.min(w, this._usToX(hi, plotW));
-      ctx.fillStyle = "rgba(88, 166, 255, 0.16)";
+      ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
       ctx.fillRect(x0, this.rulerHeight, Math.max(1, x1 - x0), h - this.rulerHeight);
-      ctx.strokeStyle = "#58a6ff";
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = th.accent;
+      ctx.lineWidth = 1.2;
       ctx.beginPath();
       ctx.moveTo(x0 + 0.5, this.rulerHeight);
       ctx.lineTo(x0 + 0.5, h);
@@ -852,17 +873,19 @@ export class TraceTimelineViewer {
 
     // 4. Hover Crosshair
     if (this.hoverX >= this.labelWidth) {
-      ctx.strokeStyle = "rgba(230, 237, 243, 0.35)";
+      ctx.strokeStyle = th.muted;
+      ctx.globalAlpha = 0.45;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
       ctx.moveTo(this.hoverX + 0.5, this.rulerHeight);
       ctx.lineTo(this.hoverX + 0.5, h);
       ctx.stroke();
       ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
     }
   }
 
-  _renderHardwareTrack(ctx, y, height, plotW) {
+  _renderHardwareTrack(ctx, y, height, plotW, th) {
     const pts = this.hwTrack;
     if (pts.length < 2) return;
     const t0 = pts[0].ts_ms;
@@ -881,8 +904,8 @@ export class TraceTimelineViewer {
       if (i === 0) ctx.moveTo(px, py);
       else ctx.lineTo(px, py);
     }
-    ctx.strokeStyle = "#34d399";
-    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = th.green;
+    ctx.lineWidth = 1.7;
     ctx.stroke();
     ctx.restore();
   }

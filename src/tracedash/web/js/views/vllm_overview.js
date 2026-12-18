@@ -1,10 +1,11 @@
 import { apiJson } from "../api.js";
 import { escapeHtml, initChart, setDualAxisOption, setTimeSeriesOption } from "../charts.js";
+import { t } from "../i18n.js";
 
 export async function mountVllmOverview(root, ctx) {
   const inst = ctx.instance;
   if (!inst) {
-    root.innerHTML = `<div class="empty-state">Add or select a vLLM server in the sidebar.</div>`;
+    root.innerHTML = `<div class="empty-state">${escapeHtml(t("ov_empty"))}</div>`;
     return { destroy() {} };
   }
 
@@ -13,62 +14,62 @@ export async function mountVllmOverview(root, ctx) {
     <div class="page-header">
       <div>
         <h1 class="page-title">${escapeHtml(inst.name)}</h1>
-        <div class="page-sub">${escapeHtml(inst.base_url)} · Model: <span class="mono">${escapeHtml(modelName)}</span></div>
+        <div class="page-sub">${escapeHtml(inst.base_url)} · ${escapeHtml(t("ov_model"))}: <span class="mono">${escapeHtml(modelName)}</span></div>
       </div>
       <div class="btn-row">
-        <button id="btn-edit-prof-dir" class="btn btn-secondary btn-xs">Profiler Dir</button>
-        <button id="btn-goto-profiler" class="btn btn-primary btn-xs">Open Timeline Profiler</button>
-        <button id="btn-del-inst" class="btn btn-danger btn-xs">Remove</button>
+        <button id="btn-edit-prof-dir" class="btn btn-secondary btn-xs">${escapeHtml(t("ov_btn_prof_dir"))}</button>
+        <button id="btn-goto-profiler" class="btn btn-primary btn-xs">${escapeHtml(t("ov_btn_open_timeline"))}</button>
+        <button id="btn-del-inst" class="btn btn-danger btn-xs">${escapeHtml(t("ov_btn_remove"))}</button>
       </div>
     </div>
 
     <div id="vllm-kpis" class="kpi-grid"></div>
 
-    <div class="grid-2">
+    <div class="charts-grid-overview">
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">Token Throughput</h3>
-          <span class="card-hint">tokens / sec</span>
+          <h3 class="card-title">${escapeHtml(t("ov_chart_tp"))}</h3>
+          <span class="card-hint">${escapeHtml(t("ov_chart_tp_hint"))}</span>
         </div>
         <div id="chart-vllm-tp" class="chart-box"></div>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">Time To First Token (TTFT)</h3>
-          <span class="card-hint">milliseconds</span>
+          <h3 class="card-title">${escapeHtml(t("ov_chart_ttft"))}</h3>
+          <span class="card-hint">${escapeHtml(t("ov_chart_ttft_hint"))}</span>
         </div>
         <div id="chart-vllm-ttft" class="chart-box"></div>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">Inter-Token Latency (ITL / TPOT)</h3>
-          <span class="card-hint">milliseconds</span>
+          <h3 class="card-title">${escapeHtml(t("ov_chart_itl"))}</h3>
+          <span class="card-hint">${escapeHtml(t("ov_chart_itl_hint"))}</span>
         </div>
         <div id="chart-vllm-itl" class="chart-box"></div>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">Request Phase Split (Queue / Prefill / Decode)</h3>
-          <span class="card-hint">mean milliseconds</span>
+          <h3 class="card-title">${escapeHtml(t("ov_chart_phase"))}</h3>
+          <span class="card-hint">${escapeHtml(t("ov_chart_phase_hint"))}</span>
         </div>
         <div id="chart-vllm-phase" class="chart-box"></div>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">Scheduler Queue &amp; KV Cache Pressure</h3>
-          <span class="card-hint">Left: Reqs · Right: KV %</span>
+          <h3 class="card-title">${escapeHtml(t("ov_chart_sched"))}</h3>
+          <span class="card-hint">${escapeHtml(t("ov_chart_sched_hint"))}</span>
         </div>
         <div id="chart-vllm-sched" class="chart-box"></div>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">GPU Compute &amp; Memory Correlation</h3>
-          <span class="card-hint">Left: GPU % · Right: GiB</span>
+          <h3 class="card-title">${escapeHtml(t("ov_chart_gpu"))}</h3>
+          <span class="card-hint">${escapeHtml(t("ov_chart_gpu_hint"))}</span>
         </div>
         <div id="chart-vllm-gpu" class="chart-box"></div>
       </div>
@@ -84,7 +85,7 @@ export async function mountVllmOverview(root, ctx) {
 
   root.querySelector("#btn-goto-profiler").addEventListener("click", () => ctx.navigate("vllm_profiler"));
   root.querySelector("#btn-edit-prof-dir").addEventListener("click", async () => {
-    const dir = prompt("Absolute torch_profiler_dir on this host:", inst.profiler_dir || "/tmp/tracedash_traces");
+    const dir = prompt(t("ov_prompt_prof_dir"), inst.profiler_dir || "/tmp/tracedash_traces");
     if (dir === null) return;
     await apiJson(`/api/instances/${encodeURIComponent(inst.id)}`, {
       method: "PATCH",
@@ -93,7 +94,7 @@ export async function mountVllmOverview(root, ctx) {
     await ctx.reloadInstances();
   });
   root.querySelector("#btn-del-inst").addEventListener("click", async () => {
-    if (!confirm(`Remove "${inst.name}"?`)) return;
+    if (!confirm(`${t("ov_confirm_remove")} "${inst.name}"?`)) return;
     await apiJson(`/api/instances/${encodeURIComponent(inst.id)}`, { method: "DELETE" });
     await ctx.reloadInstances();
   });
@@ -108,32 +109,32 @@ export async function mountVllmOverview(root, ctx) {
 
     root.querySelector("#vllm-kpis").innerHTML = `
       <div class="kpi-card">
-        <div class="kpi-label">Gen Throughput</div>
+        <div class="kpi-label">${escapeHtml(t("ov_kpi_gen"))}</div>
         <div class="kpi-value" style="color:var(--accent);">${fmt(v.gen_tok_s, " tok/s")}</div>
-        <div class="kpi-sub">Prompt: ${fmt(v.prompt_tok_s, " tok/s")}</div>
+        <div class="kpi-sub">${escapeHtml(t("ov_kpi_prompt"))}: ${fmt(v.prompt_tok_s, " tok/s")}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">TTFT P50</div>
+        <div class="kpi-label">${escapeHtml(t("ov_kpi_ttft"))}</div>
         <div class="kpi-value">${fmt(v.ttft_ms_p50 ?? v.ttft_ms_mean, " ms")}</div>
         <div class="kpi-sub">P99: ${fmt(v.ttft_ms_p99, " ms")}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">ITL / TPOT</div>
+        <div class="kpi-label">${escapeHtml(t("ov_kpi_itl"))}</div>
         <div class="kpi-value">${fmt(v.itl_ms_p50 ?? v.tpot_ms_mean, " ms")}</div>
         <div class="kpi-sub">ITL P99: ${fmt(v.itl_ms_p99, " ms")}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Running / Waiting</div>
+        <div class="kpi-label">${escapeHtml(t("ov_kpi_queue"))}</div>
         <div class="kpi-value" style="color:${waiting > 0 ? "var(--amber)" : "var(--text)"};">${v.running_reqs ?? 0} / ${waiting}</div>
         <div class="kpi-sub">Req/s: ${(v.req_success_rate ?? 0).toFixed(2)}</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">KV Cache Usage</div>
+        <div class="kpi-label">${escapeHtml(t("ov_kpi_kv"))}</div>
         <div class="kpi-value">${kv.toFixed(1)}%</div>
         <div class="meter-track"><div class="meter-fill" style="width:${Math.min(100, kv)}%; background:${kvColor};"></div></div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">Prefix Cache Hit</div>
+        <div class="kpi-label">${escapeHtml(t("ov_kpi_prefix"))}</div>
         <div class="kpi-value">${pc.toFixed(1)}%</div>
         <div class="meter-track"><div class="meter-fill" style="width:${Math.min(100, pc)}%; background:var(--purple);"></div></div>
       </div>
@@ -151,8 +152,8 @@ export async function mountVllmOverview(root, ctx) {
     setTimeSeriesOption(
       tpChart,
       [
-        { name: "Gen tok/s", color: "#58a6ff", area: true, data: s.gen_tok_s || [] },
-        { name: "Prompt tok/s", color: "#a371f7", data: s.prompt_tok_s || [] },
+        { name: t("series_gen_tps"), color: "#38bdf8", area: true, data: s.gen_tok_s || [] },
+        { name: t("series_prompt_tps"), color: "#a78bfa", data: s.prompt_tok_s || [] },
       ],
       ""
     );
@@ -160,9 +161,9 @@ export async function mountVllmOverview(root, ctx) {
     setTimeSeriesOption(
       ttftChart,
       [
-        { name: "TTFT P50", color: "#3fb950", data: s.ttft_ms_p50 || [] },
-        { name: "TTFT Mean", color: "#58a6ff", data: s.ttft_ms_mean || [] },
-        { name: "TTFT P99", color: "#f85149", data: s.ttft_ms_p99 || [] },
+        { name: "TTFT P50", color: "#34d399", data: s.ttft_ms_p50 || [] },
+        { name: "TTFT Mean", color: "#38bdf8", data: s.ttft_ms_mean || [] },
+        { name: "TTFT P99", color: "#fb7185", data: s.ttft_ms_p99 || [] },
       ],
       "ms"
     );
@@ -170,9 +171,9 @@ export async function mountVllmOverview(root, ctx) {
     setTimeSeriesOption(
       itlChart,
       [
-        { name: "ITL P50", color: "#3fb950", data: s.itl_ms_p50 || [] },
-        { name: "TPOT Mean", color: "#58a6ff", data: s.tpot_ms_mean || [] },
-        { name: "ITL P99", color: "#d29922", data: s.itl_ms_p99 || [] },
+        { name: "ITL P50", color: "#34d399", data: s.itl_ms_p50 || [] },
+        { name: "TPOT Mean", color: "#38bdf8", data: s.tpot_ms_mean || [] },
+        { name: "ITL P99", color: "#fbbf24", data: s.itl_ms_p99 || [] },
       ],
       "ms"
     );
@@ -180,9 +181,9 @@ export async function mountVllmOverview(root, ctx) {
     setTimeSeriesOption(
       phaseChart,
       [
-        { name: "Queue", color: "#f85149", stack: "phase", area: true, data: s.queue_ms_mean || [] },
-        { name: "Prefill", color: "#d29922", stack: "phase", area: true, data: s.prefill_ms_mean || [] },
-        { name: "Decode", color: "#3fb950", stack: "phase", area: true, data: s.decode_ms_mean || [] },
+        { name: "Queue", color: "#fb7185", stack: "phase", area: true, data: s.queue_ms_mean || [] },
+        { name: "Prefill", color: "#fbbf24", stack: "phase", area: true, data: s.prefill_ms_mean || [] },
+        { name: "Decode", color: "#34d399", stack: "phase", area: true, data: s.decode_ms_mean || [] },
       ],
       "ms"
     );
@@ -190,10 +191,10 @@ export async function mountVllmOverview(root, ctx) {
     setDualAxisOption(
       schedChart,
       [
-        { name: "Running", color: "#3fb950", step: "end", data: s.running_reqs || [] },
-        { name: "Waiting", color: "#f85149", step: "end", data: s.waiting_reqs || [] },
+        { name: t("series_running"), color: "#34d399", step: "end", data: s.running_reqs || [] },
+        { name: t("series_waiting"), color: "#fb7185", step: "end", data: s.waiting_reqs || [] },
       ],
-      [{ name: "KV Cache %", color: "#d29922", dashed: true, data: s.kv_cache_usage_pct || [] }],
+      [{ name: "KV Cache %", color: "#fbbf24", dashed: true, data: s.kv_cache_usage_pct || [] }],
       "",
       "%",
       { rightMax: 100 }
@@ -202,11 +203,11 @@ export async function mountVllmOverview(root, ctx) {
     const gpus = hwRows.filter((r) => r.kind === "gpu");
     setDualAxisOption(
       gpuChart,
-      [{ name: "GPU Compute %", color: "#3fb950", area: true, data: gpus.map((r) => [r.timestamp_ms, r.util_compute_pct]) }],
+      [{ name: t("series_gpu_util"), color: "#34d399", area: true, data: gpus.map((r) => [r.timestamp_ms, r.util_compute_pct]) }],
       [
         {
-          name: "GPU Mem (GiB)",
-          color: "#58a6ff",
+          name: t("series_gpu_mem"),
+          color: "#38bdf8",
           dashed: true,
           data: gpus.map((r) => [
             r.timestamp_ms,
@@ -228,6 +229,9 @@ export async function mountVllmOverview(root, ctx) {
       if (snap) renderKpis(snap);
     },
     onRangeChange() {
+      refresh().catch(() => {});
+    },
+    onThemeChange() {
       refresh().catch(() => {});
     },
     destroy() {

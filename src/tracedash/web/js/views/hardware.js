@@ -1,29 +1,30 @@
 import { apiJson } from "../api.js";
 import { escapeHtml, fmtGiB, initChart, setDualAxisOption } from "../charts.js";
+import { t } from "../i18n.js";
 
 export async function mountHardwareView(root, ctx) {
   root.innerHTML = `
     <div class="page-header">
       <div>
-        <h1 class="page-title">GPU Telemetry</h1>
-        <div class="page-sub">Real-time compute, unified VRAM+GTT memory, power, thermals, and host memory pressure</div>
+        <h1 class="page-title">${escapeHtml(t("hw_title"))}</h1>
+        <div class="page-sub">${escapeHtml(t("hw_sub"))}</div>
       </div>
     </div>
     <div id="gpu-kpis" class="kpi-grid-4"></div>
     <div class="grid-2">
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">GPU Compute Utilization &amp; Power</h3>
-          <span class="card-hint">Left: % · Right: W</span>
+          <h3 class="card-title">${escapeHtml(t("hw_chart_util_pwr"))}</h3>
+          <span class="card-hint">${escapeHtml(t("hw_chart_util_pwr_hint"))}</span>
         </div>
-        <div id="hw-chart-util-pwr" class="chart-box"></div>
+        <div id="hw-chart-util-pwr" class="chart-box-tall"></div>
       </div>
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">GPU Memory (VRAM + GTT) &amp; Temperature</h3>
-          <span class="card-hint">Left: GiB · Right: °C</span>
+          <h3 class="card-title">${escapeHtml(t("hw_chart_mem_temp"))}</h3>
+          <span class="card-hint">${escapeHtml(t("hw_chart_mem_temp_hint"))}</span>
         </div>
-        <div id="hw-chart-mem-temp" class="chart-box"></div>
+        <div id="hw-chart-mem-temp" class="chart-box-tall"></div>
       </div>
     </div>
     <div id="host-strip-card" class="card"></div>
@@ -38,7 +39,7 @@ export async function mountHardwareView(root, ctx) {
     const kpiEl = root.querySelector("#gpu-kpis");
 
     if (!gpus.length) {
-      kpiEl.innerHTML = `<div class="empty-state">No GPU detected on this host.</div>`;
+      kpiEl.innerHTML = `<div class="empty-state">${escapeHtml(t("hw_no_gpu"))}</div>`;
     } else {
       const g = gpus[0];
       const util = g.util_compute_pct ?? 0;
@@ -49,24 +50,24 @@ export async function mountHardwareView(root, ctx) {
 
       kpiEl.innerHTML = `
         <div class="kpi-card">
-          <div class="kpi-label">GPU Compute (${escapeHtml(g.device_id)})</div>
-          <div class="kpi-value">${util.toFixed(0)}%</div>
+          <div class="kpi-label">${escapeHtml(t("hw_kpi_compute"))} (${escapeHtml(g.device_id)})</div>
+          <div class="kpi-value" style="color:var(--green);">${util.toFixed(0)}%</div>
           <div class="kpi-sub">${escapeHtml(g.name)}</div>
           <div class="meter-track"><div class="meter-fill" style="width:${util}%; background:var(--green);"></div></div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">${g.gtt_total_bytes ? "Unified Memory (VRAM+GTT)" : "GPU VRAM"}</div>
-          <div class="kpi-value">${fmtGiB(memUsed)}</div>
-          <div class="kpi-sub">Total ${fmtGiB(memTot)} (${memPct.toFixed(1)}%)${g.gtt_total_bytes ? ` · GTT ${fmtGiB(g.gtt_used_bytes)}` : ""}</div>
+          <div class="kpi-label">${escapeHtml(g.gtt_total_bytes ? t("hw_kpi_unified") : t("hw_kpi_vram"))}</div>
+          <div class="kpi-value" style="color:var(--accent);">${fmtGiB(memUsed)}</div>
+          <div class="kpi-sub">${escapeHtml(t("hw_kpi_total"))} ${fmtGiB(memTot)} (${memPct.toFixed(1)}%)${g.gtt_total_bytes ? ` · GTT ${fmtGiB(g.gtt_used_bytes)}` : ""}</div>
           <div class="meter-track"><div class="meter-fill" style="width:${memPct}%; background:${memColor};"></div></div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">Power &amp; Thermal</div>
+          <div class="kpi-label">${escapeHtml(t("hw_kpi_pwr_temp"))}</div>
           <div class="kpi-value">${g.power_w != null ? `${g.power_w.toFixed(1)} W` : "—"}</div>
-          <div class="kpi-sub">Temp: ${g.temp_c != null ? `${g.temp_c.toFixed(1)} °C` : "—"}</div>
+          <div class="kpi-sub">${escapeHtml(t("hw_kpi_temp_lbl"))}: ${g.temp_c != null ? `${g.temp_c.toFixed(1)} °C` : "—"}</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">Clocks</div>
+          <div class="kpi-label">${escapeHtml(t("hw_kpi_clocks"))}</div>
           <div class="kpi-value">${g.clock_mhz != null ? `${g.clock_mhz} MHz` : "—"}</div>
           <div class="kpi-sub">MCLK: ${g.mem_clock_mhz != null ? `${g.mem_clock_mhz} MHz` : "—"}${g.extra?.fclk_mhz ? ` · FCLK: ${g.extra.fclk_mhz} MHz` : ""}</div>
         </div>
@@ -77,13 +78,13 @@ export async function mountHardwareView(root, ctx) {
       const swapWarn = (host.swap_used_bytes || 0) > 256 * 1024 ** 2;
       root.querySelector("#host-strip-card").innerHTML = `
         <div class="card-header">
-          <h3 class="card-title">Host System Memory &amp; CPU</h3>
-          <span class="badge ${swapWarn ? "badge-red" : "badge-green"}">${swapWarn ? "Swap Active" : "Healthy"}</span>
+          <h3 class="card-title">${escapeHtml(t("hw_host_title"))}</h3>
+          <span class="badge ${swapWarn ? "badge-amber" : "badge-green"}">${escapeHtml(swapWarn ? t("hw_swap_active") : t("hw_healthy"))}</span>
         </div>
         <div class="tl-insp-grid">
           <div><span class="muted">CPU</span><strong class="mono">${host.util_compute_pct ?? 0}% (${escapeHtml(host.name)})</strong></div>
-          <div><span class="muted">System RAM</span><strong class="mono">${fmtGiB(host.mem_used_bytes)} / ${fmtGiB(host.mem_total_bytes)}</strong></div>
-          <div><span class="muted">Swap Used</span><strong class="mono" style="color:${swapWarn ? "var(--red)" : "var(--text)"};">${fmtGiB(host.swap_used_bytes)}</strong></div>
+          <div><span class="muted">${escapeHtml(t("hw_sys_ram"))}</span><strong class="mono">${fmtGiB(host.mem_used_bytes)} / ${fmtGiB(host.mem_total_bytes)}</strong></div>
+          <div><span class="muted">${escapeHtml(t("hw_swap_used"))}</span><strong class="mono" style="color:${swapWarn ? "var(--amber)" : "var(--text)"};">${fmtGiB(host.swap_used_bytes)}</strong></div>
         </div>
       `;
     }
@@ -99,8 +100,8 @@ export async function mountHardwareView(root, ctx) {
     const gpus = history.filter((r) => r.kind === "gpu");
     setDualAxisOption(
       utilPwrChart,
-      [{ name: "GPU Compute %", color: "#3fb950", area: true, data: gpus.map((r) => [r.timestamp_ms, r.util_compute_pct]) }],
-      [{ name: "Power (W)", color: "#d29922", data: gpus.map((r) => [r.timestamp_ms, r.power_w]) }],
+      [{ name: t("series_gpu_util"), color: "#34d399", area: true, data: gpus.map((r) => [r.timestamp_ms, r.util_compute_pct]) }],
+      [{ name: `${t("hw_power")} (W)`, color: "#fbbf24", data: gpus.map((r) => [r.timestamp_ms, r.power_w]) }],
       "%",
       "W",
       { leftMax: 100 }
@@ -113,8 +114,8 @@ export async function mountHardwareView(root, ctx) {
       memTempChart,
       [
         {
-          name: "GPU Mem (GiB)",
-          color: "#58a6ff",
+          name: t("series_gpu_mem"),
+          color: "#38bdf8",
           area: true,
           data: gpus.map((r) => [
             r.timestamp_ms,
@@ -122,7 +123,7 @@ export async function mountHardwareView(root, ctx) {
           ]),
         },
       ],
-      [{ name: "Temp (°C)", color: "#f85149", dashed: true, data: gpus.map((r) => [r.timestamp_ms, r.temp_c]) }],
+      [{ name: `${t("hw_temp")} (°C)`, color: "#fb7185", dashed: true, data: gpus.map((r) => [r.timestamp_ms, r.temp_c]) }],
       " GiB",
       "°C",
       { leftMax: memTotalGiB }
@@ -136,6 +137,9 @@ export async function mountHardwareView(root, ctx) {
       if (frame.hardware) renderCards(frame.hardware);
     },
     onRangeChange() {
+      refresh().catch(() => {});
+    },
+    onThemeChange() {
       refresh().catch(() => {});
     },
     destroy() {

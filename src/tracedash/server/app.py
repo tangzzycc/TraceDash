@@ -226,7 +226,7 @@ def create_app(
     app.include_router(build_router())
 
     if WEB_DIR.is_dir():
-        for subdir in ("css", "js", "vendor"):
+        for subdir in ("css", "js", "vendor", "fonts"):
             sub_path = WEB_DIR / subdir
             if sub_path.is_dir():
                 app.mount(f"/{subdir}", StaticFiles(directory=str(sub_path)), name=f"web-{subdir}")

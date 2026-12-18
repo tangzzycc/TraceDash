@@ -1,12 +1,13 @@
 import { apiJson, streamSsePost } from "../api.js";
-import { escapeHtml, initChart, setBarOption, setCategoryBarOption } from "../charts.js";
+import { escapeHtml, initChart, resizeChart, setBarOption, setCategoryBarOption } from "../charts.js";
+import { t } from "../i18n.js";
 import { openTraceInPerfetto } from "../perfetto.js";
 import { CATEGORY_COLORS, TraceTimelineViewer } from "../timeline.js";
 
 export async function mountVllmProfiler(root, ctx) {
   const inst = ctx.instance;
   if (!inst) {
-    root.innerHTML = `<div class="empty-state">Select a vLLM instance first.</div>`;
+    root.innerHTML = `<div class="empty-state">${escapeHtml(t("prof_empty"))}</div>`;
     return { destroy() {} };
   }
 
@@ -22,8 +23,8 @@ export async function mountVllmProfiler(root, ctx) {
   root.innerHTML = `
     <div class="page-header">
       <div>
-        <h1 class="page-title">Interactive Timeline Profiler · ${escapeHtml(inst.name)}</h1>
-        <div class="page-sub">Built-in Perfetto-style trace viewer: profile a live request and zoom straight into GPU streams, PyTorch ops, and idle bubbles</div>
+        <h1 class="page-title">${escapeHtml(t("prof_title"))} · ${escapeHtml(inst.name)}</h1>
+        <div class="page-sub">${escapeHtml(t("prof_sub"))}</div>
       </div>
       <div id="prof-history-bar" class="history-pills"></div>
     </div>
@@ -31,67 +32,75 @@ export async function mountVllmProfiler(root, ctx) {
     <div class="card">
       <form id="prof-form" class="control-bar">
         <label class="field">
-          <span>Model</span>
+          <span>${escapeHtml(t("prof_model"))}</span>
           <input type="text" name="model" value="${escapeHtml(defaultModel)}" required />
         </label>
         <label class="field">
-          <span>Prompt</span>
-          <input type="text" name="prompt" value="Explain how paged attention eliminates KV cache fragmentation in 3 concise sentences." required />
+          <span>${escapeHtml(t("prof_prompt"))}</span>
+          <input type="text" name="prompt" value="${escapeHtml(t("prof_default_prompt"))}" required />
         </label>
         <label class="field">
-          <span>Max Tokens</span>
+          <span>${escapeHtml(t("prof_max_tokens"))}</span>
           <input type="number" name="max_tokens" value="32" min="1" max="1024" />
         </label>
         <label class="field">
-          <span>Mode</span>
+          <span>${escapeHtml(t("prof_mode"))}</span>
           <select name="mode">
-            <option value="live_window">Live Window</option>
-            <option value="isolated">Isolated (Idle Only)</option>
+            <option value="live_window">${escapeHtml(t("prof_mode_live"))}</option>
+            <option value="isolated">${escapeHtml(t("prof_mode_isolated"))}</option>
           </select>
         </label>
         <div class="btn-row">
-          <button type="button" id="btn-stream-only" class="btn btn-secondary">Stream</button>
-          <button type="submit" id="btn-profile-run" class="btn btn-primary">Profile Request</button>
+          <button type="button" id="btn-stream-only" class="btn btn-secondary">${escapeHtml(t("prof_btn_stream"))}</button>
+          <button type="submit" id="btn-profile-run" class="btn btn-primary">${escapeHtml(t("prof_btn_capture"))}</button>
         </div>
       </form>
       <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
-        <span id="prof-status" class="muted" style="font-size:12px;">Ready. Click "Profile Request" to capture a trace and open the interactive timeline below.</span>
+        <span id="prof-status" class="muted" style="font-size:12px;">${escapeHtml(t("prof_ready"))}</span>
         <div id="req-badges" class="btn-row"></div>
       </div>
     </div>
 
     <div id="timeline-mount"></div>
 
-    <div id="details-section" style="display:none; flex-direction:column; gap:14px;">
+    <div id="details-section" style="display:none; flex-direction:column; gap:16px;">
       <div id="analysis-kpis" class="kpi-grid-4"></div>
 
-      <div class="grid-2">
+      <div class="grid-breakdown">
         <div class="card">
           <div class="card-header">
-            <h3 class="card-title">Response Output &amp; Per-Token ITL</h3>
-            <span class="card-hint">ms between consecutive tokens</span>
+            <h3 class="card-title">${escapeHtml(t("prof_card_breakdown"))}</h3>
+            <div id="raw-actions" class="btn-row"></div>
+          </div>
+          <div id="chart-cat-bar" class="chart-box-tall"></div>
+        </div>
+
+        <div id="diag-card" class="card">
+          <div class="card-header">
+            <h3 class="card-title">${escapeHtml(t("prof_card_diag"))}</h3>
+            <span class="card-hint">${escapeHtml(t("prof_card_diag_hint"))}</span>
+          </div>
+          <div id="diag-body" class="diag-list"></div>
+        </div>
+
+        <div id="response-card" class="card" style="display:none;">
+          <div class="card-header">
+            <h3 class="card-title">${escapeHtml(t("prof_card_response"))}</h3>
+            <span class="card-hint">${escapeHtml(t("prof_card_response_hint"))}</span>
           </div>
           <div id="req-output" class="output-box"></div>
           <div id="chart-itl" class="chart-box-sm"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <h3 class="card-title">Execution Breakdown</h3>
-            <div id="raw-actions" class="btn-row"></div>
-          </div>
-          <div id="chart-cat-bar" class="chart-box"></div>
         </div>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <div class="tabs" style="border:none; padding:0;">
-            <button class="tab-btn active" data-tab="operators">Top PyTorch Operators</button>
-            <button class="tab-btn" data-tab="kernels">Top GPU Kernels</button>
-            <button class="tab-btn" data-tab="gaps">GPU Idle Bubbles</button>
+          <div class="tabs">
+            <button class="tab-btn active" data-tab="operators">${escapeHtml(t("prof_tab_ops"))}</button>
+            <button class="tab-btn" data-tab="kernels">${escapeHtml(t("prof_tab_kernels"))}</button>
+            <button class="tab-btn" data-tab="gaps">${escapeHtml(t("prof_tab_gaps"))}</button>
           </div>
-          <span class="card-hint">Click any row to locate &amp; zoom in Timeline above</span>
+          <span class="card-hint">${escapeHtml(t("prof_table_hint"))}</span>
         </div>
         <div id="analysis-table" class="table-wrap"></div>
       </div>
@@ -103,31 +112,106 @@ export async function mountVllmProfiler(root, ctx) {
   const outEl = root.querySelector("#req-output");
   const timelineMount = root.querySelector("#timeline-mount");
   const detailsSection = root.querySelector("#details-section");
-  const itlChart = initChart(root.querySelector("#chart-itl"));
-  const catChart = initChart(root.querySelector("#chart-cat-bar"));
+  const diagCard = root.querySelector("#diag-card");
+  const responseCard = root.querySelector("#response-card");
 
+  let itlChart = null;
+  let catChart = null;
   let activeProfile = null;
+  let lastRequestMetrics = null;
   let timelineViewer = null;
   let activeTab = "operators";
 
+  function ensureCatChart() {
+    if (!catChart) catChart = initChart(root.querySelector("#chart-cat-bar"));
+    return catChart;
+  }
+
+  function ensureItlChart() {
+    if (!itlChart) itlChart = initChart(root.querySelector("#chart-itl"));
+    return itlChart;
+  }
+
+  function showResponsePanel(show) {
+    responseCard.style.display = show ? "flex" : "none";
+    diagCard.style.display = show ? "none" : "flex";
+  }
+
   function renderRequestBadges(rm) {
-    if (!rm) {
+    lastRequestMetrics = rm || null;
+    if (!rm || (!rm.output_text && !(rm.itl_ms && rm.itl_ms.length))) {
       badgesEl.innerHTML = "";
+      showResponsePanel(false);
       return;
     }
+    showResponsePanel(true);
     badgesEl.innerHTML = `
       <span class="badge">TTFT ${rm.ttft_ms ?? "—"} ms</span>
       <span class="badge badge-green">${rm.tok_per_s ?? "—"} tok/s</span>
       <span class="badge badge-amber">${rm.output_tokens} tok · E2E ${rm.e2e_ms} ms</span>
     `;
-    outEl.textContent = rm.output_text || "(empty)";
+    outEl.textContent = rm.output_text || "";
+    const ch = ensureItlChart();
     setBarOption(
-      itlChart,
+      ch,
       (rm.itl_ms || []).map((_, i) => `#${i + 2}`),
       rm.itl_ms || [],
       "ms",
-      "#58a6ff"
+      "#38bdf8"
     );
+    resizeChart(ch);
+  }
+
+  function renderBreakdownChart(rep) {
+    if (!rep) return;
+    const hasGpu = rep.gpu_event_count > 0;
+    const ch = ensureCatChart();
+    if (hasGpu && rep.categories.length) {
+      setCategoryBarOption(ch, rep.categories, CATEGORY_COLORS);
+    } else {
+      const topCpuCats = rep.top_operators.slice(0, 8).map((o) => ({
+        category: o.name.replace(/^(vllm::|aten::|_rocm_C::)/, ""),
+        total_ms: o.self_cpu_ms,
+        pct_of_gpu_busy: rep.trace_span_ms > 0 ? (100 * o.self_cpu_ms) / rep.trace_span_ms : 0,
+      }));
+      setCategoryBarOption(ch, topCpuCats, CATEGORY_COLORS);
+    }
+    resizeChart(ch);
+  }
+
+  function renderDiagnostics(rep) {
+    const hasGpu = rep.gpu_event_count > 0;
+    const topCat = hasGpu && rep.categories[0]
+      ? `${rep.categories[0].category} (${rep.categories[0].pct_of_gpu_busy.toFixed(1)}%)`
+      : rep.top_operators[0]
+      ? rep.top_operators[0].name
+      : "—";
+    const syncWarn = rep.sync_call_count > 5;
+    root.querySelector("#diag-body").innerHTML = `
+      <div class="diag-item">
+        <span class="diag-item-lbl">${escapeHtml(t("diag_mode"))}</span>
+        <span class="diag-item-val">${escapeHtml(hasGpu ? t("diag_mode_gpu") : t("diag_mode_cpu"))}</span>
+      </div>
+      <div class="diag-item">
+        <span class="diag-item-lbl">${escapeHtml(t("diag_stream_eff"))}</span>
+        <span class="diag-item-val" style="color:${hasGpu && rep.gpu_active_pct >= 75 ? "var(--green)" : "var(--amber)"};">
+          ${hasGpu ? `${rep.gpu_active_pct.toFixed(1)}% Active · ${rep.gpu_idle_pct.toFixed(1)}% Idle` : `${rep.cpu_op_count.toLocaleString()} CPU Ops`}
+        </span>
+      </div>
+      <div class="diag-item">
+        <span class="diag-item-lbl">${escapeHtml(t("diag_host_sync"))}</span>
+        <span class="diag-item-val" style="color:${syncWarn ? "var(--amber)" : "var(--green)"};">
+          ${rep.sync_call_count} · ${escapeHtml(syncWarn ? t("diag_host_sync_warn") : t("diag_host_sync_ok"))}
+        </span>
+      </div>
+      <div class="diag-item">
+        <span class="diag-item-lbl">${escapeHtml(t("diag_top_cat"))}</span>
+        <span class="diag-item-val" style="color:var(--accent);">${escapeHtml(topCat)}</span>
+      </div>
+      <div class="diag-tip">
+        <strong>${escapeHtml(t("diag_tip_title"))}：</strong>${escapeHtml(t("diag_tip_body"))}
+      </div>
+    `;
   }
 
   function renderTable() {
@@ -138,7 +222,14 @@ export async function mountVllmProfiler(root, ctx) {
     if (activeTab === "kernels") {
       el.innerHTML = rep.top_kernels.length
         ? `<table>
-            <thead><tr><th>GPU Kernel</th><th>Category</th><th class="num">Calls</th><th class="num">Total (ms)</th><th class="num">% GPU</th><th class="num">Avg (us)</th></tr></thead>
+            <thead><tr>
+              <th>${escapeHtml(t("col_kernel"))}</th>
+              <th>${escapeHtml(t("col_category"))}</th>
+              <th class="num">${escapeHtml(t("col_calls"))}</th>
+              <th class="num">${escapeHtml(t("col_total_ms"))}</th>
+              <th class="num">${escapeHtml(t("col_pct_gpu"))}</th>
+              <th class="num">${escapeHtml(t("col_avg_us"))}</th>
+            </tr></thead>
             <tbody>
               ${rep.top_kernels
                 .map(
@@ -154,11 +245,18 @@ export async function mountVllmProfiler(root, ctx) {
                 .join("")}
             </tbody>
           </table>`
-        : `<div class="muted" style="padding:12px;">No GPU kernel events in this trace (see PyTorch Operators tab).</div>`;
+        : `<div class="muted" style="padding:14px;">${escapeHtml(t("prof_no_kernels"))}</div>`;
     } else if (activeTab === "operators") {
       el.innerHTML = `
         <table>
-          <thead><tr><th>PyTorch Operator</th><th>Input Shapes</th><th class="num">Calls</th><th class="num">Self CPU (ms)</th><th class="num">GPU (ms)</th><th class="num">% GPU</th></tr></thead>
+          <thead><tr>
+            <th>${escapeHtml(t("col_op"))}</th>
+            <th>${escapeHtml(t("col_shapes"))}</th>
+            <th class="num">${escapeHtml(t("col_calls"))}</th>
+            <th class="num">${escapeHtml(t("col_self_cpu"))}</th>
+            <th class="num">${escapeHtml(t("col_gpu_ms"))}</th>
+            <th class="num">${escapeHtml(t("col_pct_gpu"))}</th>
+          </tr></thead>
           <tbody>
             ${rep.top_operators
               .map(
@@ -177,7 +275,12 @@ export async function mountVllmProfiler(root, ctx) {
     } else {
       el.innerHTML = rep.top_idle_gaps.length
         ? `<table>
-            <thead><tr><th class="num">Start (ms)</th><th class="num">Gap (ms)</th><th>Prev → Next Kernel</th><th>CPU Context</th></tr></thead>
+            <thead><tr>
+              <th class="num">${escapeHtml(t("col_start_ms"))}</th>
+              <th class="num">${escapeHtml(t("col_gap_ms"))}</th>
+              <th>${escapeHtml(t("col_prev_next"))}</th>
+              <th>${escapeHtml(t("col_cpu_ctx"))}</th>
+            </tr></thead>
             <tbody>
               ${rep.top_idle_gaps
                 .map(
@@ -191,7 +294,7 @@ export async function mountVllmProfiler(root, ctx) {
                 .join("")}
             </tbody>
           </table>`
-        : `<div class="muted" style="padding:12px;">No GPU idle gaps ≥ 0.5 ms recorded.</div>`;
+        : `<div class="muted" style="padding:14px;">${escapeHtml(t("prof_no_gaps"))}</div>`;
     }
 
     el.querySelectorAll("[data-focus-name]").forEach((row) => {
@@ -209,7 +312,7 @@ export async function mountVllmProfiler(root, ctx) {
   }
 
   async function openProfile(profileId) {
-    statusEl.textContent = `Loading timeline for ${profileId}...`;
+    statusEl.textContent = `${t("prof_loading")} ${profileId}…`;
     const [detail, tlData] = await Promise.all([
       apiJson(`/api/profiles/${encodeURIComponent(profileId)}`),
       apiJson(`/api/profiles/${encodeURIComponent(profileId)}/timeline`),
@@ -220,30 +323,30 @@ export async function mountVllmProfiler(root, ctx) {
 
     const rep = detail.analysis;
     detailsSection.style.display = "flex";
-    if (detail.request_metrics) renderRequestBadges(detail.request_metrics);
+    renderRequestBadges(detail.request_metrics);
 
     if (rep) {
       const hasGpu = rep.gpu_event_count > 0;
       root.querySelector("#analysis-kpis").innerHTML = `
         <div class="kpi-card">
-          <div class="kpi-label">${hasGpu ? "GPU Active %" : "Trace Span"}</div>
+          <div class="kpi-label">${escapeHtml(hasGpu ? t("prof_kpi_gpu_active") : t("prof_kpi_span"))}</div>
           <div class="kpi-value" style="color:${hasGpu ? "var(--green)" : "var(--accent)"};">${hasGpu ? `${rep.gpu_active_pct.toFixed(1)}%` : `${rep.trace_span_ms.toFixed(1)} ms`}</div>
-          <div class="kpi-sub">${hasGpu ? `Idle bubble: ${rep.gpu_idle_pct.toFixed(1)}%` : "CPU operator flame trace"}</div>
+          <div class="kpi-sub">${escapeHtml(hasGpu ? `${t("prof_kpi_idle_bubble")}: ${rep.gpu_idle_pct.toFixed(1)}%` : t("prof_kpi_cpu_flame"))}</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">${hasGpu ? "GPU Busy Union" : "PyTorch CPU Ops"}</div>
+          <div class="kpi-label">${escapeHtml(hasGpu ? t("prof_kpi_gpu_busy") : t("prof_kpi_cpu_ops"))}</div>
           <div class="kpi-value">${hasGpu ? `${rep.gpu_busy_union_ms.toFixed(2)} ms` : rep.cpu_op_count.toLocaleString()}</div>
-          <div class="kpi-sub">Span: ${rep.trace_span_ms.toFixed(2)} ms</div>
+          <div class="kpi-sub">${escapeHtml(t("prof_kpi_span_sub"))}: ${rep.trace_span_ms.toFixed(2)} ms</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">GPU Kernels / Syncs</div>
+          <div class="kpi-label">${escapeHtml(t("prof_kpi_kernels"))}</div>
           <div class="kpi-value">${rep.gpu_event_count.toLocaleString()}</div>
-          <div class="kpi-sub">Host sync calls: ${rep.sync_call_count}</div>
+          <div class="kpi-sub">${escapeHtml(t("prof_kpi_syncs"))}: ${rep.sync_call_count}</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">Top Hotspot</div>
+          <div class="kpi-label">${escapeHtml(t("prof_kpi_hotspot"))}</div>
           <div class="kpi-value" style="font-size:14px;">${escapeHtml((hasGpu ? rep.top_kernels[0]?.name : rep.top_operators[0]?.name) || "—")}</div>
-          <div class="kpi-sub">${hasGpu && rep.top_kernels[0] ? `${rep.top_kernels[0].total_ms} ms (${rep.top_kernels[0].pct_of_gpu_busy}%)` : rep.top_operators[0] ? `${rep.top_operators[0].self_cpu_ms} ms (${rep.top_operators[0].count} calls)` : ""}</div>
+          <div class="kpi-sub">${hasGpu && rep.top_kernels[0] ? `${rep.top_kernels[0].total_ms} ms (${rep.top_kernels[0].pct_of_gpu_busy}%)` : rep.top_operators[0] ? `${rep.top_operators[0].self_cpu_ms} ms (${rep.top_operators[0].count} ${t("prof_kpi_calls")})` : ""}</div>
         </div>
       `;
 
@@ -251,8 +354,8 @@ export async function mountVllmProfiler(root, ctx) {
       const fileName = primaryFile ? primaryFile.split("/").pop() : rep.trace_file;
       const rawUrl = `/api/profiles/${encodeURIComponent(detail.profile_id)}/raw/${encodeURIComponent(fileName)}`;
       root.querySelector("#raw-actions").innerHTML = `
-        <a class="btn btn-secondary btn-xs" href="${rawUrl}" download>Download .gz</a>
-        <button id="btn-ext-perfetto" class="btn btn-secondary btn-xs">External Perfetto ↗</button>
+        <a class="btn btn-secondary btn-xs" href="${rawUrl}" download>${escapeHtml(t("prof_btn_download"))}</a>
+        <button id="btn-ext-perfetto" class="btn btn-secondary btn-xs">${escapeHtml(t("prof_btn_perfetto"))}</button>
       `;
       root.querySelector("#btn-ext-perfetto").addEventListener("click", () => {
         openTraceInPerfetto(rawUrl, `TraceDash ${detail.profile_id}`, fileName).catch((err) => {
@@ -260,22 +363,14 @@ export async function mountVllmProfiler(root, ctx) {
         });
       });
 
-      if (hasGpu && rep.categories.length) {
-        setCategoryBarOption(catChart, rep.categories, CATEGORY_COLORS);
-      } else {
-        const topCpuCats = rep.top_operators.slice(0, 8).map((o) => ({
-          category: o.name.replace(/^(vllm::|aten::|_rocm_C::)/, ""),
-          total_ms: o.self_cpu_ms,
-          pct_of_gpu_busy: rep.trace_span_ms > 0 ? (100 * o.self_cpu_ms) / rep.trace_span_ms : 0,
-        }));
-        setCategoryBarOption(catChart, topCpuCats, CATEGORY_COLORS);
-      }
+      renderDiagnostics(rep);
+      requestAnimationFrame(() => renderBreakdownChart(rep));
 
       activeTab = hasGpu ? "kernels" : "operators";
       root.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === activeTab));
       renderTable();
     }
-    statusEl.textContent = `Loaded ${profileId}.`;
+    statusEl.textContent = `${t("prof_loaded")} ${profileId}。`;
   }
 
   async function refreshHistory(autoLoadLatest = false) {
@@ -285,7 +380,7 @@ export async function mountVllmProfiler(root, ctx) {
       .slice(0, 6)
       .map(
         (r) =>
-          `<button class="history-pill ${activeProfile?.profile_id === r.profile_id ? "active" : ""}" data-pid="${escapeHtml(r.profile_id)}">${escapeHtml(r.profile_id)}</button>`
+          `<button class="history-pill ${activeProfile?.profile_id === r.profile_id ? "active" : ""}" data-pid="${escapeHtml(r.profile_id)}">${escapeHtml(r.prompt_preview || r.profile_id)}</button>`
       )
       .join("");
     bar.querySelectorAll("[data-pid]").forEach((btn) => {
@@ -317,8 +412,9 @@ export async function mountVllmProfiler(root, ctx) {
   btnStream.addEventListener("click", async () => {
     const fd = new FormData(form);
     detailsSection.style.display = "flex";
+    showResponsePanel(true);
     outEl.textContent = "";
-    statusEl.textContent = "Streaming...";
+    statusEl.textContent = t("prof_streaming");
     btnStream.disabled = btnProfile.disabled = true;
     try {
       await streamSsePost(
@@ -335,7 +431,7 @@ export async function mountVllmProfiler(root, ctx) {
           },
           onSummary(s) {
             renderRequestBadges(s);
-            statusEl.textContent = `Streamed ${s.output_tokens} tokens in ${s.e2e_ms} ms.`;
+            statusEl.textContent = `${s.output_tokens} tokens · ${s.e2e_ms} ms (${s.tok_per_s} tok/s)`;
           },
           onError(e) {
             statusEl.textContent = `Error: ${e.message}`;
@@ -343,7 +439,7 @@ export async function mountVllmProfiler(root, ctx) {
         }
       );
     } catch (err) {
-      statusEl.textContent = `Stream failed: ${err.message}`;
+      statusEl.textContent = `${err.message}`;
     } finally {
       btnStream.disabled = btnProfile.disabled = false;
     }
@@ -353,7 +449,7 @@ export async function mountVllmProfiler(root, ctx) {
     e.preventDefault();
     const fd = new FormData(form);
     btnStream.disabled = btnProfile.disabled = true;
-    statusEl.textContent = "Capturing live profile (/start_profile → request → /stop_profile → timeline)...";
+    statusEl.textContent = t("prof_capturing");
     try {
       const rec = await apiJson("/api/profiles/run", {
         method: "POST",
@@ -369,8 +465,9 @@ export async function mountVllmProfiler(root, ctx) {
       });
       await openProfile(rec.profile_id);
       await refreshHistory(false);
+      statusEl.textContent = `${t("prof_captured")} (${rec.profile_id})`;
     } catch (err) {
-      statusEl.textContent = `Profile failed: ${err.message}`;
+      statusEl.textContent = `${err.message}`;
     } finally {
       btnStream.disabled = btnProfile.disabled = false;
     }
@@ -378,6 +475,11 @@ export async function mountVllmProfiler(root, ctx) {
 
   await refreshHistory(true);
   return {
+    onThemeChange() {
+      if (timelineViewer) timelineViewer.render();
+      if (activeProfile?.analysis) renderBreakdownChart(activeProfile.analysis);
+      if (lastRequestMetrics) renderRequestBadges(lastRequestMetrics);
+    },
     destroy() {
       if (timelineViewer) timelineViewer.destroy();
     },

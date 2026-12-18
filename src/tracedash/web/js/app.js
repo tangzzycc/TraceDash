@@ -1,5 +1,6 @@
 import { apiJson, connectLiveStream } from "./api.js";
 import { escapeHtml, fmtGiB } from "./charts.js";
+import { applyTheme, cycleTheme, getLang, getTheme, localizeAlert, t, toggleLang } from "./i18n.js";
 import { mountHardwareView } from "./views/hardware.js";
 import { mountTraceLab } from "./views/trace_lab.js";
 import { mountVllmOverview } from "./views/vllm_overview.js";
@@ -11,60 +12,80 @@ const state = {
   instances: [],
   selectedInstanceId: null,
   activeViewHandle: null,
+  latestHardware: [],
+  latestAlerts: [],
+  dismissedAlertsKey: "",
+  wsStatus: "connecting",
 };
 
 const viewContainer = document.querySelector("#view-container");
-const instanceListEl = document.querySelector("#instance-list");
-const subtabsEl = document.querySelector("#vllm-subtabs");
+const instanceSelectEl = document.querySelector("#instance-select");
+const instDotEl = document.querySelector("#inst-dot");
 const hwStripEl = document.querySelector("#hw-strip");
 const alertBarEl = document.querySelector("#alert-bar");
 const wsDotEl = document.querySelector("#ws-dot");
 const wsLabelEl = document.querySelector("#ws-label");
 const rangeSelect = document.querySelector("#range-select");
+const btnTheme = document.querySelector("#btn-theme");
+const themeLabelEl = document.querySelector("#theme-label");
+const btnLang = document.querySelector("#btn-lang");
 const modalEl = document.querySelector("#modal-add");
 
 function selectedInstance() {
   return state.instances.find((i) => i.id === state.selectedInstanceId) || null;
 }
 
-function renderSidebar() {
+function applyStaticTranslations() {
+  document.querySelectorAll("[data-i18n]").forEach((el) => {
+    const key = el.dataset.i18n;
+    if (key) el.textContent = t(key);
+  });
+  const themeKey = `theme_${getTheme()}`;
+  themeLabelEl.textContent = t(themeKey);
+  btnTheme.title = t("theme_title");
+  btnLang.title = t("lang_title");
+  btnLang.textContent = getLang() === "zh" ? "EN" : "中文";
+  document.querySelector("#btn-add-instance").title = t("btn_add_server");
+  renderWsStatus();
+  renderInstancePicker();
+  renderHardwareStrip(state.latestHardware);
+  renderAlerts(state.latestAlerts);
+}
+
+function renderWsStatus() {
+  const s = state.wsStatus;
+  wsDotEl.className = `dot ${s === "open" ? "dot-green" : s === "connecting" ? "dot-amber" : "dot-red"}`;
+  wsLabelEl.textContent = s === "open" ? t("ws_live") : s === "connecting" ? t("ws_connecting") : t("ws_offline");
+}
+
+function renderInstancePicker() {
   if (!state.instances.length) {
-    instanceListEl.innerHTML = `<div class="muted" style="font-size:12px; padding:4px 6px;">No vLLM server. Click + above.</div>`;
-    subtabsEl.style.display = "none";
+    instanceSelectEl.innerHTML = `<option value="">${escapeHtml(t("no_instance_short"))}</option>`;
+    instanceSelectEl.disabled = true;
+    instDotEl.className = "dot dot-muted";
   } else {
-    instanceListEl.innerHTML = state.instances
-      .map((inst) => {
-        const healthy = inst.latest_metrics?.healthy ?? true;
-        const selected = inst.id === state.selectedInstanceId ? "selected" : "";
-        return `
-          <div class="instance-item ${selected}" data-inst="${escapeHtml(inst.id)}">
-            <div class="instance-meta">
-              <span class="instance-name">${escapeHtml(inst.name)}</span>
-              <span class="instance-url">${escapeHtml(inst.base_url.replace(/^https?:\/\//, ""))}</span>
-            </div>
-            <span class="dot ${healthy ? "dot-green" : "dot-red"}"></span>
-          </div>`;
-      })
+    instanceSelectEl.disabled = false;
+    instanceSelectEl.innerHTML = state.instances
+      .map(
+        (inst) =>
+          `<option value="${escapeHtml(inst.id)}" ${inst.id === state.selectedInstanceId ? "selected" : ""}>${escapeHtml(inst.name)}</option>`
+      )
       .join("");
-    instanceListEl.querySelectorAll("[data-inst]").forEach((el) => {
-      el.addEventListener("click", () => {
-        state.selectedInstanceId = el.dataset.inst;
-        const nextView = state.view.startsWith("vllm_") ? state.view : "vllm_overview";
-        navigate(nextView);
-      });
-    });
-    subtabsEl.style.display = state.selectedInstanceId ? "flex" : "none";
+    const cur = selectedInstance();
+    const healthy = cur?.latest_metrics?.healthy ?? true;
+    instDotEl.className = `dot ${healthy ? "dot-green" : "dot-red"}`;
   }
 
-  document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
+  document.querySelectorAll(".seg-item[data-view]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.view === state.view);
   });
 }
 
 function renderHardwareStrip(devices) {
-  const gpus = (devices || []).filter((d) => d.kind === "gpu");
+  state.latestHardware = devices || [];
+  const gpus = state.latestHardware.filter((d) => d.kind === "gpu");
   if (!gpus.length) {
-    hwStripEl.innerHTML = `<span class="muted">No GPU detected</span>`;
+    hwStripEl.innerHTML = `<span class="muted">${escapeHtml(t("hw_no_gpu"))}</span>`;
     return;
   }
   const gpu = gpus[0];
@@ -76,32 +97,40 @@ function renderHardwareStrip(devices) {
     : gpu.mem_total_bytes || 0;
 
   const parts = [
-    `<span class="hw-metric"><span class="dot dot-cyan"></span><strong>${escapeHtml(gpu.name)}</strong></span>`,
+    `<span class="hw-metric"><span class="dot dot-cyan"></span><strong>${escapeHtml(gpu.name.replace(/\s*\(card\d+\)/i, ""))}</strong></span>`,
     `<span class="hw-sep"></span>`,
-    `<span class="hw-metric"><span class="lbl">Util</span><strong>${gpu.util_compute_pct != null ? `${gpu.util_compute_pct.toFixed(0)}%` : "—"}</strong></span>`,
-    `<span class="hw-metric"><span class="lbl">GPU Mem</span><strong>${fmtGiB(memUsed)} / ${fmtGiB(memTot)}</strong></span>`,
+    `<span class="hw-metric"><span class="lbl">${escapeHtml(t("hw_util"))}</span><strong>${gpu.util_compute_pct != null ? `${gpu.util_compute_pct.toFixed(0)}%` : "—"}</strong></span>`,
+    `<span class="hw-metric"><span class="lbl">${escapeHtml(t("hw_mem"))}</span><strong>${fmtGiB(memUsed)} / ${fmtGiB(memTot)}</strong></span>`,
   ];
   if (gpu.power_w != null) {
-    parts.push(`<span class="hw-metric"><span class="lbl">Power</span><strong>${gpu.power_w.toFixed(0)} W</strong></span>`);
+    parts.push(`<span class="hw-metric hw-optional"><span class="lbl">${escapeHtml(t("hw_power"))}</span><strong>${gpu.power_w.toFixed(0)} W</strong></span>`);
   }
   if (gpu.temp_c != null) {
-    parts.push(`<span class="hw-metric"><span class="lbl">Temp</span><strong>${gpu.temp_c.toFixed(0)} °C</strong></span>`);
-  }
-  if (gpu.clock_mhz != null) {
-    parts.push(`<span class="hw-metric"><span class="lbl">SCLK</span><strong>${gpu.clock_mhz} MHz</strong></span>`);
+    parts.push(`<span class="hw-metric hw-optional"><span class="lbl">${escapeHtml(t("hw_temp"))}</span><strong>${gpu.temp_c.toFixed(0)} °C</strong></span>`);
   }
   hwStripEl.innerHTML = parts.join("");
 }
 
 function renderAlerts(alerts) {
-  if (!alerts?.length) {
+  state.latestAlerts = alerts || [];
+  const key = state.latestAlerts.map((a) => `${a.code}:${a.source}`).join("|");
+  if (!state.latestAlerts.length || key === state.dismissedAlertsKey) {
     alertBarEl.style.display = "none";
     return;
   }
   alertBarEl.style.display = "flex";
-  alertBarEl.innerHTML = alerts
-    .map((a) => `<span><strong>[${escapeHtml(a.code)}]</strong> ${escapeHtml(a.message)}</span>`)
-    .join("");
+  alertBarEl.innerHTML = `
+    <div class="alert-strip-items">
+      ${state.latestAlerts
+        .map((a) => `<span><strong class="mono">[${escapeHtml(a.code)}]</strong> ${escapeHtml(localizeAlert(a))}</span>`)
+        .join("")}
+    </div>
+    <button class="alert-dismiss" id="btn-dismiss-alert" title="关闭">&times;</button>
+  `;
+  alertBarEl.querySelector("#btn-dismiss-alert")?.addEventListener("click", () => {
+    state.dismissedAlertsKey = key;
+    alertBarEl.style.display = "none";
+  });
 }
 
 async function navigate(viewName) {
@@ -109,7 +138,7 @@ async function navigate(viewName) {
     state.activeViewHandle.destroy();
   }
   state.view = viewName;
-  renderSidebar();
+  renderInstancePicker();
 
   const ctx = {
     range: state.range,
@@ -141,8 +170,20 @@ async function reloadInstances() {
   await navigate(state.view);
 }
 
-document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
+// Event bindings
+document.querySelectorAll(".seg-item[data-view]").forEach((btn) => {
   btn.addEventListener("click", () => navigate(btn.dataset.view));
+});
+
+document.querySelector("#brand-home").addEventListener("click", (e) => {
+  e.preventDefault();
+  navigate(state.selectedInstanceId ? "vllm_overview" : "hardware");
+});
+
+instanceSelectEl.addEventListener("change", () => {
+  state.selectedInstanceId = instanceSelectEl.value || null;
+  const nextView = state.view.startsWith("vllm_") ? state.view : "vllm_overview";
+  navigate(nextView);
 });
 
 rangeSelect.addEventListener("change", () => {
@@ -150,6 +191,22 @@ rangeSelect.addEventListener("change", () => {
   if (state.activeViewHandle?.onRangeChange) {
     state.activeViewHandle.onRangeChange(state.range);
   }
+});
+
+btnTheme.addEventListener("click", () => {
+  cycleTheme();
+  applyStaticTranslations();
+  if (state.activeViewHandle?.onThemeChange) {
+    state.activeViewHandle.onThemeChange();
+  } else {
+    navigate(state.view);
+  }
+});
+
+btnLang.addEventListener("click", () => {
+  toggleLang();
+  applyStaticTranslations();
+  navigate(state.view);
 });
 
 function toggleModal(open) {
@@ -178,11 +235,13 @@ document.querySelector("#form-add-instance").addEventListener("submit", async (e
     state.instances = await apiJson("/api/instances");
     await navigate("vllm_overview");
   } catch (err) {
-    alert(`Failed to register server: ${err.message}`);
+    alert(`${t("modal_register_fail")}: ${err.message}`);
   }
 });
 
 async function boot() {
+  applyTheme(getTheme());
+  applyStaticTranslations();
   try {
     const hw = await apiJson("/api/hardware/devices");
     renderHardwareStrip(hw);
@@ -206,8 +265,8 @@ async function boot() {
       }
     },
     (status) => {
-      wsDotEl.className = `dot ${status === "open" ? "dot-green" : status === "connecting" ? "dot-amber" : "dot-red"}`;
-      wsLabelEl.textContent = status === "open" ? "Live" : status === "connecting" ? "Connecting" : "Offline";
+      state.wsStatus = status;
+      renderWsStatus();
     }
   );
 }
