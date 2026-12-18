@@ -1,6 +1,7 @@
 import { apiJson, connectLiveStream } from "./api.js";
 import { escapeHtml, fmtGiB } from "./charts.js";
 import { applyTheme, cycleTheme, getLang, getTheme, localizeAlert, t, toggleLang } from "./i18n.js";
+import { mountGuideView } from "./views/guide.js";
 import { mountHardwareView } from "./views/hardware.js";
 import { mountTraceLab } from "./views/trace_lab.js";
 import { mountVllmOverview } from "./views/vllm_overview.js";
@@ -155,6 +156,8 @@ async function navigate(viewName) {
     state.activeViewHandle = await mountVllmOverview(viewContainer, ctx);
   } else if (viewName === "vllm_profiler") {
     state.activeViewHandle = await mountVllmProfiler(viewContainer, ctx);
+  } else if (viewName === "guide") {
+    state.activeViewHandle = await mountGuideView(viewContainer, ctx);
   }
 }
 

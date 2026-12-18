@@ -1,6 +1,6 @@
 import { apiJson, streamSsePost } from "../api.js";
 import { escapeHtml, initChart, resizeChart, setBarOption, setCategoryBarOption } from "../charts.js";
-import { t } from "../i18n.js";
+import { getLang, t } from "../i18n.js";
 import { openTraceInPerfetto } from "../perfetto.js";
 import { CATEGORY_COLORS, TraceTimelineViewer } from "../timeline.js";
 
@@ -152,12 +152,13 @@ export async function mountVllmProfiler(root, ctx) {
     `;
     outEl.textContent = rm.output_text || "";
     const ch = ensureItlChart();
+    const decodeSpeeds = (rm.itl_ms || []).map((ms) => (ms > 0 ? +(1000 / ms).toFixed(1) : 0));
     setBarOption(
       ch,
-      (rm.itl_ms || []).map((_, i) => `#${i + 2}`),
-      rm.itl_ms || [],
-      "ms",
-      "#38bdf8"
+      decodeSpeeds.map((_, i) => `#${i + 2}`),
+      decodeSpeeds,
+      " tok/s",
+      "#34d399"
     );
     resizeChart(ch);
   }
@@ -373,16 +374,28 @@ export async function mountVllmProfiler(root, ctx) {
     statusEl.textContent = `${t("prof_loaded")} ${profileId}。`;
   }
 
+  function formatHistoryPill(r) {
+    const isImport = r.mode === "imported";
+    const tag = isImport ? (getLang() === "zh" ? "导入" : "Import") : (getLang() === "zh" ? "在线" : "Live");
+    const tagCls = isImport ? "pill-tag-import" : "pill-tag-live";
+    const rawLabel = (r.prompt_preview || r.profile_id).trim();
+    const shortLabel = rawLabel.length > 22 ? `${rawLabel.slice(0, 21)}…` : rawLabel;
+    const ms = r.analysis ? `${Math.round(r.analysis.gpu_busy_union_ms || r.analysis.trace_span_ms)}ms` : "";
+    const tip = `${r.profile_id} (${r.mode})\n${rawLabel}`;
+    return `<button class="history-pill ${activeProfile?.profile_id === r.profile_id ? "active" : ""}" data-pid="${escapeHtml(r.profile_id)}" title="${escapeHtml(tip)}">
+      <span class="pill-tag ${tagCls}">${escapeHtml(tag)}</span>
+      <span>${escapeHtml(shortLabel)}</span>
+      ${ms ? `<span class="muted">${escapeHtml(ms)}</span>` : ""}
+    </button>`;
+  }
+
   async function refreshHistory(autoLoadLatest = false) {
     const runs = (await apiJson("/api/profiles?limit=12")).filter((r) => r.status === "completed" && r.analysis);
     const bar = root.querySelector("#prof-history-bar");
-    bar.innerHTML = runs
-      .slice(0, 6)
-      .map(
-        (r) =>
-          `<button class="history-pill ${activeProfile?.profile_id === r.profile_id ? "active" : ""}" data-pid="${escapeHtml(r.profile_id)}">${escapeHtml(r.prompt_preview || r.profile_id)}</button>`
-      )
-      .join("");
+    const prefix = runs.length
+      ? `<span class="history-prefix">${escapeHtml(getLang() === "zh" ? "历史 Trace：" : "Recent Traces:")}</span>`
+      : "";
+    bar.innerHTML = prefix + runs.slice(0, 6).map(formatHistoryPill).join("");
     bar.querySelectorAll("[data-pid]").forEach((btn) => {
       btn.addEventListener("click", () => {
         bar.querySelectorAll(".history-pill").forEach((b) => b.classList.remove("active"));

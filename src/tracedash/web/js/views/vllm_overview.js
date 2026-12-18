@@ -99,6 +99,17 @@ export async function mountVllmOverview(root, ctx) {
     await ctx.reloadInstances();
   });
 
+  function msToTokS(ms) {
+    if (ms == null || ms <= 0) return null;
+    return 1000 / ms;
+  }
+
+  function seriesMsToTokS(points) {
+    return (points || [])
+      .filter((p) => p && p[1] != null && p[1] > 0)
+      .map((p) => [p[0], +(1000 / p[1]).toFixed(1)]);
+  }
+
   function renderKpis(snap) {
     const v = snap?.values || {};
     const fmt = (x, unit = "") => (x != null ? `${Number(x).toFixed(1)}${unit}` : "—");
@@ -106,6 +117,9 @@ export async function mountVllmOverview(root, ctx) {
     const kvColor = kv > 85 ? "var(--red)" : kv > 60 ? "var(--amber)" : "var(--green)";
     const pc = v.prefix_cache_hit_rate_pct ?? 0;
     const waiting = v.waiting_reqs ?? 0;
+    const itlP50 = v.itl_ms_p50 ?? v.tpot_ms_mean;
+    const decP50 = msToTokS(itlP50);
+    const decP99 = msToTokS(v.itl_ms_p99);
 
     root.querySelector("#vllm-kpis").innerHTML = `
       <div class="kpi-card">
@@ -120,8 +134,8 @@ export async function mountVllmOverview(root, ctx) {
       </div>
       <div class="kpi-card">
         <div class="kpi-label">${escapeHtml(t("ov_kpi_itl"))}</div>
-        <div class="kpi-value">${fmt(v.itl_ms_p50 ?? v.tpot_ms_mean, " ms")}</div>
-        <div class="kpi-sub">ITL P99: ${fmt(v.itl_ms_p99, " ms")}</div>
+        <div class="kpi-value" style="color:var(--green);">${fmt(decP50, " tok/s")}</div>
+        <div class="kpi-sub">${escapeHtml(t("ov_kpi_decode_p99_sub"))}: ${fmt(decP99, " tok/s")}${itlP50 != null ? ` · ${Number(itlP50).toFixed(1)} ms` : ""}</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">${escapeHtml(t("ov_kpi_queue"))}</div>
@@ -171,11 +185,11 @@ export async function mountVllmOverview(root, ctx) {
     setTimeSeriesOption(
       itlChart,
       [
-        { name: "ITL P50", color: "#34d399", data: s.itl_ms_p50 || [] },
-        { name: "TPOT Mean", color: "#38bdf8", data: s.tpot_ms_mean || [] },
-        { name: "ITL P99", color: "#fbbf24", data: s.itl_ms_p99 || [] },
+        { name: t("series_decode_p50"), color: "#34d399", area: true, data: seriesMsToTokS(s.itl_ms_p50) },
+        { name: t("series_decode_mean"), color: "#38bdf8", data: seriesMsToTokS(s.tpot_ms_mean) },
+        { name: t("series_decode_p99"), color: "#fbbf24", data: seriesMsToTokS(s.itl_ms_p99) },
       ],
-      "ms"
+      " tok/s"
     );
 
     setTimeSeriesOption(
