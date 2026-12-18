@@ -132,3 +132,29 @@ def test_analyze_rocm_hip_trace_and_ab_diff(tmp_path: Path) -> None:
     assert diff["gpu_busy_candidate_ms"] == 1.5
     assert diff["gpu_busy_speedup"] == 3.333
     assert "| **GPU Busy Union**" in diff["markdown_table"]
+
+
+def test_analyze_cpu_op_only_trace_preserves_operators_and_span(tmp_path: Path) -> None:
+    cpu_only = [
+        {
+            "name": "aten::linear",
+            "cat": "cpu_op",
+            "ts": 1000.0,
+            "dur": 2500.0,
+            "args": {"Input Dims": [[1, 2048], [4096, 2048]]},
+        },
+        {
+            "name": "aten::rms_norm",
+            "cat": "cpu_op",
+            "ts": 4000.0,
+            "dur": 1000.0,
+            "args": {"Input Dims": [[1, 2048]]},
+        },
+    ]
+    path = _write_trace(tmp_path / "cpu_only.pt.trace.json.gz", cpu_only)
+    rep = analyze_chrome_trace(path)
+    assert rep.gpu_event_count == 0
+    assert rep.cpu_op_count == 2
+    assert rep.trace_span_ms == 4.0
+    assert [op.name for op in rep.top_operators] == ["aten::linear", "aten::rms_norm"]
+    assert rep.top_operators[0].self_cpu_ms == 2.5

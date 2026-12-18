@@ -85,6 +85,8 @@ def analyze_chrome_trace(
 
     cpu_op_count = 0
     sync_call_count = 0
+    cpu_min_ts: float | None = None
+    cpu_max_end: float | None = None
 
     for ev in events:
         dur_raw = ev.get("dur")
@@ -122,6 +124,10 @@ def analyze_chrome_trace(
 
         elif cat_low == "cpu_op":
             cpu_op_count += 1
+            if cpu_min_ts is None or ts < cpu_min_ts:
+                cpu_min_ts = ts
+            if cpu_max_end is None or end > cpu_max_end:
+                cpu_max_end = end
             dims = _format_input_dims(args.get("Input Dims"))
             ostat = op_cpu_stats[name]
             ostat[0] += 1
@@ -148,17 +154,39 @@ def analyze_chrome_trace(
                 cpu_context.append((ts, end, dur, name, cat_low))
 
     if not gpu_events:
+        cpu_span_ms = (
+            round(max(0.0, cpu_max_end - cpu_min_ts) / 1000.0, 3)
+            if cpu_min_ts is not None and cpu_max_end is not None
+            else 0.0
+        )
+        cpu_top_ops = [
+            OperatorStat(
+                name=_short_name(op_name, 100),
+                count=int(stat[0]),
+                self_cpu_ms=round(stat[1] / 1000.0, 3),
+                gpu_ms=0.0,
+                pct_of_gpu_busy=0.0,
+                avg_gpu_us=0.0,
+                input_dims_sample=stat[3],
+            )
+            for op_name, stat in sorted(
+                op_cpu_stats.items(),
+                key=lambda kv: kv[1][1],
+                reverse=True,
+            )[:top_n]
+        ]
         return TraceAnalysisReport(
             trace_file=trace_path.name,
             total_events=len(events),
             gpu_event_count=0,
             cpu_op_count=cpu_op_count,
             sync_call_count=sync_call_count,
-            trace_span_ms=0.0,
+            trace_span_ms=cpu_span_ms,
             gpu_busy_union_ms=0.0,
-            gpu_idle_union_ms=0.0,
+            gpu_idle_union_ms=cpu_span_ms,
             gpu_active_pct=0.0,
-            gpu_idle_pct=100.0,
+            gpu_idle_pct=100.0 if cpu_span_ms > 0 else 0.0,
+            top_operators=cpu_top_ops,
         )
 
     gpu_events.sort(key=lambda r: r[0])

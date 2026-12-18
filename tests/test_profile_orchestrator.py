@@ -60,8 +60,7 @@ class _FakeAdapter:
     ) -> dict[str, Any]:
         self.stopped += 1
         prefix = params.profile_prefix if params else "unknown"
-        # Write both a frontend trace (CPU-only) and a rank-0 GPU worker trace.
-        fe = self.profiler_dir / f"{prefix}_frontend_1.pt.trace.json.gz"
+        fe = self.profiler_dir / f"{prefix}_host_1234.async_llm.1.pt.trace.json.gz"
         fe.write_bytes(gzip.compress(json.dumps({"traceEvents": []}).encode()))
         worker = self.profiler_dir / f"{prefix}_rank-0_1.pt.trace.json.gz"
         worker.write_bytes(

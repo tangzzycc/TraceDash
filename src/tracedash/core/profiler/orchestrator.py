@@ -31,13 +31,19 @@ def _is_trace_file(path: Path) -> bool:
     return name.endswith(".trace.json.gz") or name.endswith(".trace.json")
 
 
+def _is_frontend_trace(path: Path) -> bool:
+    name = path.name.lower()
+    return any(tok in name for tok in ("async_llm", "frontend", "api_server"))
+
+
 def _select_primary_trace(files: list[Path]) -> Path | None:
     if not files:
         return None
-    # Prefer GPU worker rank traces over CPU-only AsyncLLM frontend traces.
-    worker_traces = [f for f in files if "frontend" not in f.name.lower()]
+    worker_traces = [f for f in files if not _is_frontend_trace(f)]
     candidates = worker_traces if worker_traces else files
-    candidates.sort(key=lambda p: ("rank-0" not in p.name, -p.stat().st_size))
+    candidates.sort(
+        key=lambda p: ("rank-0" not in p.name and "tp0" not in p.name, -p.stat().st_size)
+    )
     return candidates[0]
 
 
@@ -47,8 +53,9 @@ async def _wait_for_trace_files(
     before_files: set[Path],
     timeout_s: float = 30.0,
 ) -> list[Path]:
-    """Wait until matching trace files appear and stop growing on disk."""
+    """Wait until matching GPU worker trace files appear and stop growing on disk."""
     deadline = time.monotonic() + timeout_s
+    fallback_deadline = deadline - min(3.0, timeout_s * 0.25)
     last_sizes: dict[Path, int] = {}
     stable_ticks = 0
 
@@ -64,8 +71,13 @@ async def _wait_for_trace_files(
                     if p.is_file() and _is_trace_file(p) and p not in before_files
                 ]
             if prefix_matches:
+                has_worker = any(not _is_frontend_trace(p) for p in prefix_matches)
                 curr_sizes = {p: p.stat().st_size for p in prefix_matches}
-                if curr_sizes == last_sizes and all(sz > 0 for sz in curr_sizes.values()):
+                if (
+                    curr_sizes == last_sizes
+                    and all(sz > 0 for sz in curr_sizes.values())
+                    and (has_worker or time.monotonic() >= fallback_deadline)
+                ):
                     stable_ticks += 1
                     if stable_ticks >= 2:
                         return sorted(prefix_matches)

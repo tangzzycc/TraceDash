@@ -271,6 +271,12 @@ export async function mountVllmProfiler(root, ctx) {
       ],
       "val"
     );
+    if (rep.gpu_event_count === 0 && rep.cpu_op_count > 0) {
+      activeTab = "operators";
+      root.querySelectorAll(".tab-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.tab === "operators");
+      });
+    }
     renderTable();
   }
 
