@@ -371,15 +371,22 @@ export async function mountOmniProfiler(root, ctx) {
     timelineViewer = new TraceTimelineViewer(timelineMount, tlData);
 
     // Multi-stage file switcher when a capture produced multiple trace files
-    const names = (detail.trace_files || []).map((f) => f.split("/").pop());
-    if (names.length > 1) {
+    const entries = (detail.trace_files || []).map((f) => {
+      const parts = f.split("/");
+      const base = parts[parts.length - 1];
+      const parent = parts.length >= 2 ? parts[parts.length - 2] : "";
+      const key = parent ? `${parent}/${base}` : base;
+      const label = base.startsWith("trace_rank") && parent ? `${parent.slice(-18)}/${base}` : base;
+      return { key, base, label };
+    });
+    if (entries.length > 1) {
       stageFilesBar.style.display = "flex";
       stageFilesBar.innerHTML =
         `<span class="history-prefix">${escapeHtml(t("omni_trace_files"))}</span>` +
-        names
+        entries
           .map(
-            (n) =>
-              `<button class="history-pill ${n === activeFile ? "active" : ""}" data-stage-file="${escapeHtml(n)}">${escapeHtml(n)}</button>`
+            (e) =>
+              `<button class="history-pill ${e.key === activeFile || e.base === activeFile ? "active" : ""}" data-stage-file="${escapeHtml(e.key)}">${escapeHtml(e.label)}</button>`
           )
           .join("");
       stageFilesBar.querySelectorAll("[data-stage-file]").forEach((btn) => {

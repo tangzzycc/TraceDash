@@ -457,7 +457,7 @@ def build_router() -> APIRouter:
         if file:
             for fpath in rec.trace_files:
                 p = Path(fpath)
-                if p.name == file and p.is_file():
+                if (p.name == file or f"{p.parent.name}/{p.name}" == file) and p.is_file():
                     rep = await asyncio.to_thread(analyze_chrome_trace, p)
                     payload["analysis"] = rep.model_dump()
                     break
@@ -522,7 +522,7 @@ def build_router() -> APIRouter:
         if file:
             for fpath in rec.trace_files:
                 p = Path(fpath)
-                if p.name == file and p.is_file():
+                if (p.name == file or f"{p.parent.name}/{p.name}" == file) and p.is_file():
                     target = p
                     break
         if target is None and rec.analysis is not None:

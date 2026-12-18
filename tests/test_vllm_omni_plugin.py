@@ -166,7 +166,9 @@ def test_vllm_omni_server_stage_profiling_multimodal_and_alerts(tmp_path: Path) 
         if request.url.path == "/stop_profile":
             prefix = captured_start_payloads[-1]["profile_prefix"]
             for st_id, kname in ((0, "Cijk_Alik_Bljk_MT64"), (2, "aotriton_flash_attn_fwd")):
-                tf = prof_dir / f"{prefix}_stage{st_id}_rank0.trace.json.gz"
+                sub = prof_dir / f"20261219-012630_{prefix}_stage{st_id}"
+                sub.mkdir(parents=True, exist_ok=True)
+                tf = sub / "trace_rank0.json.gz"
                 tf.write_bytes(
                     gzip.compress(
                         json.dumps(
@@ -268,13 +270,14 @@ def test_vllm_omni_server_stage_profiling_multimodal_and_alerts(tmp_path: Path) 
         assert len(prof["trace_files"]) == 2
         assert prof["request_metrics"]["modality"] == "audio"
 
-        # Switching per-stage trace files via ?file=
-        stage2_name = [Path(f).name for f in prof["trace_files"] if "stage2" in f][0]
-        tl2 = tc.get(f"/api/profiles/{prof['profile_id']}/timeline?file={stage2_name}")
+        # Switching per-stage nested trace files via ?file=parent/name
+        stage2_path = [Path(f) for f in prof["trace_files"] if "stage2" in f][0]
+        stage2_key = f"{stage2_path.parent.name}/{stage2_path.name}"
+        tl2 = tc.get(f"/api/profiles/{prof['profile_id']}/timeline?file={stage2_key}")
         assert tl2.status_code == 200
         assert "aotriton_flash_attn_fwd" in tl2.json()["strings"]
 
-        det2 = tc.get(f"/api/profiles/{prof['profile_id']}?file={stage2_name}")
+        det2 = tc.get(f"/api/profiles/{prof['profile_id']}?file={stage2_key}")
         assert det2.status_code == 200
         assert det2.json()["analysis"]["top_kernels"][0]["category"] == "Attention"
 

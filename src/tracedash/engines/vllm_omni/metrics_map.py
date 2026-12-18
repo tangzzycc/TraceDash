@@ -94,8 +94,16 @@ def _first_present(snap: PromSnapshot, names: tuple[str, ...]) -> float | None:
     return None
 
 
-def _has_any_metric(snap: PromSnapshot, prefixes: tuple[str, ...]) -> bool:
-    for m in snap.metric_names:
+def _has_nonzero_metric(snap: PromSnapshot, prefixes: tuple[str, ...]) -> bool:
+    for m, val in snap.scalars.items():
+        if m.endswith("_created") or val <= 0.0:
+            continue
+        for p in prefixes:
+            if m.startswith(p):
+                return True
+    for m, hist in snap.histograms.items():
+        if hist.total_count <= 0.0:
+            continue
         for p in prefixes:
             if m.startswith(p):
                 return True
@@ -221,14 +229,14 @@ def normalize_vllm_omni_metrics(
         "audio_underrun_ms",
         calc.histogram_window_stats(instance_id, snap, "vllm_omni:audio_underrun_s", scale=1000.0),
     )
-    if _has_any_metric(snap, ("vllm_omni:audio_frames",)):
+    if _has_nonzero_metric(snap, ("vllm_omni:audio_frames",)):
         values["audio_frames_per_s"] = round(
             calc.counter_rate(
                 instance_id, snap, ("vllm_omni:audio_frames_total", "vllm_omni:audio_frames")
             ),
             1,
         )
-    if _has_any_metric(snap, ("vllm_omni:audio_skipped_requests",)):
+    if _has_nonzero_metric(snap, ("vllm_omni:audio_skipped_requests",)):
         values["audio_skipped_rate"] = round(
             calc.counter_rate(
                 instance_id,
@@ -237,7 +245,7 @@ def normalize_vllm_omni_metrics(
             ),
             3,
         )
-    if _has_any_metric(snap, ("vllm_omni:speech_stream_",)):
+    if _has_nonzero_metric(snap, ("vllm_omni:speech_stream_",)):
         values["speech_stream_completed_rate"] = round(
             calc.counter_rate(instance_id, snap, ("vllm_omni:speech_stream_completed_total",)), 3
         )
@@ -284,7 +292,7 @@ def normalize_vllm_omni_metrics(
     # ------------------------------------------------------------------
     # 3. Diffusion / Image / Video modality metrics
     # ------------------------------------------------------------------
-    if _has_any_metric(snap, ("vllm_omni:image_count",)):
+    if _has_nonzero_metric(snap, ("vllm_omni:image_count",)):
         values["image_throughput"] = round(
             calc.counter_rate(
                 instance_id, snap, ("vllm_omni:image_count_total", "vllm_omni:image_count")
@@ -361,7 +369,7 @@ def normalize_vllm_omni_metrics(
     duplex_res = _first_present(snap, ("vllm_omni:duplex_reserved_sessions",))
     if duplex_res is not None:
         values["duplex_reserved_sessions"] = duplex_res
-    if _has_any_metric(snap, ("vllm_omni:duplex_admission_rejected",)):
+    if _has_nonzero_metric(snap, ("vllm_omni:duplex_admission_rejected",)):
         values["duplex_rejected_rate"] = round(
             calc.counter_rate(instance_id, snap, ("vllm_omni:duplex_admission_rejected_total",)), 3
         )
@@ -385,7 +393,7 @@ def normalize_vllm_omni_metrics(
     live_active = _first_present(snap, ("vllm_omni:live_active_sessions",))
     if live_active is not None:
         values["live_active_sessions"] = live_active
-    if _has_any_metric(snap, ("vllm_omni:live_audio_seconds",)):
+    if _has_nonzero_metric(snap, ("vllm_omni:live_audio_seconds",)):
         values["live_audio_s_rate"] = round(
             calc.counter_rate(instance_id, snap, ("vllm_omni:live_audio_seconds_total",)), 2
         )
@@ -583,13 +591,14 @@ def normalize_vllm_omni_metrics(
         if kv_pct is not None:
             values[f"stage_{sk}_kv_pct"] = kv_pct
 
-    # Detect active modalities so the UI displays relevant modality cards cleanly.
+    # Detect active modalities strictly from non-zero observations so empty registered
+    # families (e.g. diffusion_exec_s_count == 0 on a TTS model) do not clutter the UI.
     active_modalities: list[str] = []
-    if _has_any_metric(snap, ("vllm_omni:audio_", "vllm_omni:speech_stream_")) or any(
+    if _has_nonzero_metric(snap, ("vllm_omni:audio_", "vllm_omni:speech_stream_")) or any(
         s["stage_type"] == "audio" for s in stages_payload
     ):
         active_modalities.append("audio")
-    if _has_any_metric(
+    if _has_nonzero_metric(
         snap,
         (
             "vllm_omni:diffusion_",
@@ -600,9 +609,11 @@ def normalize_vllm_omni_metrics(
         ),
     ) or any(s["stage_type"] == "diffusion" for s in stages_payload):
         active_modalities.append("diffusion")
-    if _has_any_metric(snap, ("vllm_omni:duplex_", "vllm_omni:realtime_vad_", "vllm_omni:live_")):
+    if _has_nonzero_metric(
+        snap, ("vllm_omni:duplex_", "vllm_omni:realtime_vad_", "vllm_omni:live_")
+    ):
         active_modalities.append("realtime")
-    if edges_payload or _has_any_metric(snap, ("vllm_omni:transfer_",)):
+    if edges_payload or _has_nonzero_metric(snap, ("vllm_omni:transfer_",)):
         active_modalities.append("transfer")
     if (
         "ttft_ms_mean" in values

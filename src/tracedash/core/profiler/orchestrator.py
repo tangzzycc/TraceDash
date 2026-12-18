@@ -28,7 +28,9 @@ class ProfileBusyError(RuntimeError):
 
 def _is_trace_file(path: Path) -> bool:
     name = path.name.lower()
-    return name.endswith(".trace.json.gz") or name.endswith(".trace.json")
+    if name.endswith(".trace.json.gz") or name.endswith(".trace.json"):
+        return True
+    return name.startswith("trace_") and (name.endswith(".json.gz") or name.endswith(".json"))
 
 
 def _is_frontend_trace(path: Path) -> bool:
@@ -62,7 +64,11 @@ async def _wait_for_trace_files(
     while time.monotonic() < deadline:
         if profiler_dir.is_dir():
             prefix_matches = [
-                p for p in profiler_dir.rglob(f"{prefix}*") if p.is_file() and _is_trace_file(p)
+                p
+                for p in profiler_dir.rglob("*")
+                if p.is_file()
+                and _is_trace_file(p)
+                and (prefix in p.name or prefix in str(p.relative_to(profiler_dir)))
             ]
             if not prefix_matches:
                 prefix_matches = [
