@@ -8,6 +8,7 @@ from pathlib import Path
 
 from tracedash.core.profiler.chrome_trace import analyze_chrome_trace, diff_trace_reports
 from tracedash.core.profiler.classifier import classify_kernel
+from tracedash.core.profiler.timeline import build_trace_timeline
 
 
 def _write_trace(path: Path, events: list[dict]) -> Path:
@@ -158,3 +159,10 @@ def test_analyze_cpu_op_only_trace_preserves_operators_and_span(tmp_path: Path) 
     assert rep.trace_span_ms == 4.0
     assert [op.name for op in rep.top_operators] == ["aten::linear", "aten::rms_norm"]
     assert rep.top_operators[0].self_cpu_ms == 2.5
+
+    tl = build_trace_timeline(path)
+    assert tl["duration_us"] == 4000.0
+    assert tl["has_gpu_events"] is False
+    assert len(tl["tracks"]) == 1
+    assert tl["tracks"][0]["id"] == "cpu_ops"
+    assert len(tl["tracks"][0]["events"]) == 2

@@ -29,7 +29,7 @@ function selectedInstance() {
 
 function renderSidebar() {
   if (!state.instances.length) {
-    instanceListEl.innerHTML = `<div class="muted" style="font-size:12px; padding:4px 6px;">No vLLM servers added. Click + above.</div>`;
+    instanceListEl.innerHTML = `<div class="muted" style="font-size:12px; padding:4px 6px;">No vLLM server. Click + above.</div>`;
     subtabsEl.style.display = "none";
   } else {
     instanceListEl.innerHTML = state.instances
@@ -62,24 +62,35 @@ function renderSidebar() {
 }
 
 function renderHardwareStrip(devices) {
-  if (!devices?.length) return;
-  hwStripEl.innerHTML = devices
-    .map((d) => {
-      if (d.kind === "gpu") {
-        const memTxt = d.gtt_total_bytes
-          ? `Unified ${fmtGiB((d.mem_used_bytes || 0) + (d.gtt_used_bytes || 0))}/${fmtGiB((d.mem_total_bytes || 0) + (d.gtt_total_bytes || 0))}`
-          : `${fmtGiB(d.mem_used_bytes)}/${fmtGiB(d.mem_total_bytes)}`;
-        const pwr = d.power_w != null ? ` ${d.power_w.toFixed(0)}W` : "";
-        const temp = d.temp_c != null ? ` ${d.temp_c.toFixed(0)}C` : "";
-        return `<span class="hw-chip"><strong>${escapeHtml(d.device_id)}</strong> ${d.util_compute_pct ?? 0}% · ${memTxt}${pwr}${temp}</span>`;
-      }
-      if (d.kind === "npu") {
-        return `<span class="hw-chip"><strong>${escapeHtml(d.device_id)}</strong> XDNA (${escapeHtml(d.extra?.power_state || "ready")})</span>`;
-      }
-      const swap = (d.swap_used_bytes || 0) > 256 * 1024 ** 2 ? ` · Swap ${fmtGiB(d.swap_used_bytes)}` : "";
-      return `<span class="hw-chip"><strong>CPU</strong> ${d.util_compute_pct ?? 0}% · RAM ${fmtGiB(d.mem_used_bytes)}/${fmtGiB(d.mem_total_bytes)}${swap}</span>`;
-    })
-    .join("");
+  const gpus = (devices || []).filter((d) => d.kind === "gpu");
+  if (!gpus.length) {
+    hwStripEl.innerHTML = `<span class="muted">No GPU detected</span>`;
+    return;
+  }
+  const gpu = gpus[0];
+  const memUsed = gpu.gtt_total_bytes
+    ? (gpu.mem_used_bytes || 0) + (gpu.gtt_used_bytes || 0)
+    : gpu.mem_used_bytes || 0;
+  const memTot = gpu.gtt_total_bytes
+    ? (gpu.mem_total_bytes || 0) + (gpu.gtt_total_bytes || 0)
+    : gpu.mem_total_bytes || 0;
+
+  const parts = [
+    `<span class="hw-metric"><span class="dot dot-cyan"></span><strong>${escapeHtml(gpu.name)}</strong></span>`,
+    `<span class="hw-sep"></span>`,
+    `<span class="hw-metric"><span class="lbl">Util</span><strong>${gpu.util_compute_pct != null ? `${gpu.util_compute_pct.toFixed(0)}%` : "—"}</strong></span>`,
+    `<span class="hw-metric"><span class="lbl">GPU Mem</span><strong>${fmtGiB(memUsed)} / ${fmtGiB(memTot)}</strong></span>`,
+  ];
+  if (gpu.power_w != null) {
+    parts.push(`<span class="hw-metric"><span class="lbl">Power</span><strong>${gpu.power_w.toFixed(0)} W</strong></span>`);
+  }
+  if (gpu.temp_c != null) {
+    parts.push(`<span class="hw-metric"><span class="lbl">Temp</span><strong>${gpu.temp_c.toFixed(0)} °C</strong></span>`);
+  }
+  if (gpu.clock_mhz != null) {
+    parts.push(`<span class="hw-metric"><span class="lbl">SCLK</span><strong>${gpu.clock_mhz} MHz</strong></span>`);
+  }
+  hwStripEl.innerHTML = parts.join("");
 }
 
 function renderAlerts(alerts) {
@@ -127,14 +138,9 @@ async function reloadInstances() {
     await navigate("hardware");
     return;
   }
-  if (state.selectedInstanceId && state.view === "hardware" && !state.activeViewHandle) {
-    await navigate("vllm_overview");
-    return;
-  }
   await navigate(state.view);
 }
 
-// Navigation bindings
 document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
   btn.addEventListener("click", () => navigate(btn.dataset.view));
 });
@@ -146,7 +152,6 @@ rangeSelect.addEventListener("change", () => {
   }
 });
 
-// Modal bindings
 function toggleModal(open) {
   modalEl.style.display = open ? "flex" : "none";
 }
@@ -173,11 +178,10 @@ document.querySelector("#form-add-instance").addEventListener("submit", async (e
     state.instances = await apiJson("/api/instances");
     await navigate("vllm_overview");
   } catch (err) {
-    alert(`Failed to register instance: ${err.message}`);
+    alert(`Failed to register server: ${err.message}`);
   }
 });
 
-// Boot
 async function boot() {
   try {
     const hw = await apiJson("/api/hardware/devices");
@@ -203,7 +207,7 @@ async function boot() {
     },
     (status) => {
       wsDotEl.className = `dot ${status === "open" ? "dot-green" : status === "connecting" ? "dot-amber" : "dot-red"}`;
-      wsLabelEl.textContent = status === "open" ? "Live Stream" : status === "connecting" ? "Connecting..." : "Reconnecting...";
+      wsLabelEl.textContent = status === "open" ? "Live" : status === "connecting" ? "Connecting" : "Offline";
     }
   );
 }

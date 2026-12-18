@@ -21,7 +21,12 @@ class AcceleratorProbe(Protocol):
 class HardwareCollector:
     """Aggregates samples across all detected local accelerators and host memory."""
 
-    def __init__(self, probes: list[AcceleratorProbe] | None = None) -> None:
+    def __init__(
+        self,
+        probes: list[AcceleratorProbe] | None = None,
+        *,
+        include_npu: bool = False,
+    ) -> None:
         if probes is None:
             from tracedash.core.hardware.amd_xdna import AMDXDNAProbe
             from tracedash.core.hardware.host import HostProbe
@@ -31,9 +36,10 @@ class HardwareCollector:
             candidates: list[AcceleratorProbe] = [
                 ROCmGPUProbe(),
                 NvidiaGPUProbe(),
-                AMDXDNAProbe(),
-                HostProbe(),
             ]
+            if include_npu:
+                candidates.append(AMDXDNAProbe())
+            candidates.append(HostProbe())
             self.probes = [p for p in candidates if p.is_available()]
         else:
             self.probes = probes

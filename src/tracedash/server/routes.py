@@ -25,7 +25,12 @@ from pydantic import BaseModel, Field
 
 from tracedash import __version__
 from tracedash.core.models import InstanceConfig, ProfileRunRecord
-from tracedash.core.profiler import ProfileBusyError, analyze_chrome_trace, diff_trace_reports
+from tracedash.core.profiler import (
+    ProfileBusyError,
+    analyze_chrome_trace,
+    build_trace_timeline,
+    diff_trace_reports,
+)
 from tracedash.server.otlp import parse_otlp_json_payload
 from tracedash.server.proxy import run_streaming_chat, sse_chat_generator
 
@@ -392,6 +397,49 @@ def build_router() -> APIRouter:
             if p.name == filename and p.is_file():
                 return FileResponse(p, filename=p.name, media_type="application/octet-stream")
         raise HTTPException(status_code=404, detail="Trace file not found for this profile")
+
+    @router.get("/api/profiles/{profile_id}/timeline")
+    async def get_profile_timeline(profile_id: str, request: Request) -> dict[str, Any]:
+        st = _state(request)
+        rec = st.store.get_profile_run(profile_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Profile run not found")
+        target: Path | None = None
+        if rec.analysis is not None:
+            for fpath in rec.trace_files:
+                p = Path(fpath)
+                if p.name == rec.analysis.trace_file and p.is_file():
+                    target = p
+                    break
+        if target is None:
+            for fpath in rec.trace_files:
+                p = Path(fpath)
+                if p.is_file():
+                    target = p
+                    break
+        if target is None:
+            raise HTTPException(status_code=404, detail="Trace file no longer exists on disk")
+        timeline = await asyncio.to_thread(build_trace_timeline, target)
+        hw_window: list[dict[str, Any]] = []
+        if rec.started_ms and rec.finished_ms:
+            hw_rows = st.store.query_hardware(
+                from_ms=rec.started_ms - 500,
+                to_ms=rec.finished_ms + 500,
+            )
+            hw_window = [
+                {
+                    "ts_ms": r.timestamp_ms,
+                    "util": r.util_compute_pct,
+                    "power_w": r.power_w,
+                    "mem_gib": round(
+                        ((r.mem_used_bytes or 0) + (r.gtt_used_bytes or 0)) / 1024**3, 2
+                    ),
+                }
+                for r in hw_rows
+                if r.kind == "gpu"
+            ]
+        timeline["hardware_track"] = hw_window
+        return timeline
 
     @router.post("/api/profiles/import")
     async def import_trace(

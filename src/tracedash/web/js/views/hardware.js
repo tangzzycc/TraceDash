@@ -1,74 +1,92 @@
 import { apiJson } from "../api.js";
-import { escapeHtml, fmtGiB, initChart, setTimeSeriesOption } from "../charts.js";
+import { escapeHtml, fmtGiB, initChart, setDualAxisOption } from "../charts.js";
 
 export async function mountHardwareView(root, ctx) {
   root.innerHTML = `
     <div class="page-header">
       <div>
-        <h1 class="page-title">Hardware Cluster</h1>
-        <div class="page-sub">Real-time AMD ROCm GPU (VRAM + GTT), AMD XDNA NPU, NVIDIA CUDA, and Host Unified Memory</div>
+        <h1 class="page-title">GPU Telemetry</h1>
+        <div class="page-sub">Real-time compute, unified VRAM+GTT memory, power, thermals, and host memory pressure</div>
       </div>
     </div>
-    <div id="hw-device-cards" class="kpi-grid"></div>
+    <div id="gpu-kpis" class="kpi-grid-4"></div>
     <div class="grid-2">
       <div class="card">
-        <div class="card-header"><h3 class="card-title">Compute Utilization (%)</h3></div>
-        <div id="hw-chart-util" class="chart-box"></div>
+        <div class="card-header">
+          <h3 class="card-title">GPU Compute Utilization &amp; Power</h3>
+          <span class="card-hint">Left: % · Right: W</span>
+        </div>
+        <div id="hw-chart-util-pwr" class="chart-box"></div>
       </div>
       <div class="card">
-        <div class="card-header"><h3 class="card-title">Memory / Unified GTT Usage (GiB)</h3></div>
-        <div id="hw-chart-mem" class="chart-box"></div>
-      </div>
-      <div class="card">
-        <div class="card-header"><h3 class="card-title">Power Draw (W)</h3></div>
-        <div id="hw-chart-power" class="chart-box"></div>
-      </div>
-      <div class="card">
-        <div class="card-header"><h3 class="card-title">Temperature (C) &amp; Clocks</h3></div>
-        <div id="hw-chart-temp" class="chart-box"></div>
+        <div class="card-header">
+          <h3 class="card-title">GPU Memory (VRAM + GTT) &amp; Temperature</h3>
+          <span class="card-hint">Left: GiB · Right: °C</span>
+        </div>
+        <div id="hw-chart-mem-temp" class="chart-box"></div>
       </div>
     </div>
+    <div id="host-strip-card" class="card"></div>
   `;
 
-  const utilChart = initChart(root.querySelector("#hw-chart-util"), "hw-cluster");
-  const memChart = initChart(root.querySelector("#hw-chart-mem"), "hw-cluster");
-  const pwrChart = initChart(root.querySelector("#hw-chart-power"), "hw-cluster");
-  const tempChart = initChart(root.querySelector("#hw-chart-temp"), "hw-cluster");
+  const utilPwrChart = initChart(root.querySelector("#hw-chart-util-pwr"), "gpu-hw");
+  const memTempChart = initChart(root.querySelector("#hw-chart-mem-temp"), "gpu-hw");
 
   function renderCards(devices) {
-    const cardsEl = root.querySelector("#hw-device-cards");
-    if (!devices.length) {
-      cardsEl.innerHTML = `<div class="empty-state">No accelerators detected.</div>`;
-      return;
+    const gpus = (devices || []).filter((d) => d.kind === "gpu");
+    const host = (devices || []).find((d) => d.kind === "host");
+    const kpiEl = root.querySelector("#gpu-kpis");
+
+    if (!gpus.length) {
+      kpiEl.innerHTML = `<div class="empty-state">No GPU detected on this host.</div>`;
+    } else {
+      const g = gpus[0];
+      const util = g.util_compute_pct ?? 0;
+      const memUsed = g.gtt_total_bytes ? (g.mem_used_bytes || 0) + (g.gtt_used_bytes || 0) : g.mem_used_bytes || 0;
+      const memTot = g.gtt_total_bytes ? (g.mem_total_bytes || 0) + (g.gtt_total_bytes || 0) : g.mem_total_bytes || 1;
+      const memPct = Math.min(100, (100 * memUsed) / Math.max(1, memTot));
+      const memColor = memPct > 90 ? "var(--red)" : memPct > 75 ? "var(--amber)" : "var(--accent)";
+
+      kpiEl.innerHTML = `
+        <div class="kpi-card">
+          <div class="kpi-label">GPU Compute (${escapeHtml(g.device_id)})</div>
+          <div class="kpi-value">${util.toFixed(0)}%</div>
+          <div class="kpi-sub">${escapeHtml(g.name)}</div>
+          <div class="meter-track"><div class="meter-fill" style="width:${util}%; background:var(--green);"></div></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">${g.gtt_total_bytes ? "Unified Memory (VRAM+GTT)" : "GPU VRAM"}</div>
+          <div class="kpi-value">${fmtGiB(memUsed)}</div>
+          <div class="kpi-sub">Total ${fmtGiB(memTot)} (${memPct.toFixed(1)}%)${g.gtt_total_bytes ? ` · GTT ${fmtGiB(g.gtt_used_bytes)}` : ""}</div>
+          <div class="meter-track"><div class="meter-fill" style="width:${memPct}%; background:${memColor};"></div></div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Power &amp; Thermal</div>
+          <div class="kpi-value">${g.power_w != null ? `${g.power_w.toFixed(1)} W` : "—"}</div>
+          <div class="kpi-sub">Temp: ${g.temp_c != null ? `${g.temp_c.toFixed(1)} °C` : "—"}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Clocks</div>
+          <div class="kpi-value">${g.clock_mhz != null ? `${g.clock_mhz} MHz` : "—"}</div>
+          <div class="kpi-sub">MCLK: ${g.mem_clock_mhz != null ? `${g.mem_clock_mhz} MHz` : "—"}${g.extra?.fclk_mhz ? ` · FCLK: ${g.extra.fclk_mhz} MHz` : ""}</div>
+        </div>
+      `;
     }
-    cardsEl.innerHTML = devices
-      .map((d) => {
-        const utilStr = d.util_compute_pct != null ? `${d.util_compute_pct.toFixed(1)}%` : d.extra?.power_state || "n/a";
-        let memLine = "";
-        if (d.gtt_total_bytes) {
-          const uniUsed = (d.mem_used_bytes || 0) + (d.gtt_used_bytes || 0);
-          const uniTot = (d.mem_total_bytes || 0) + (d.gtt_total_bytes || 0);
-          memLine = `Unified ${fmtGiB(uniUsed)} / ${fmtGiB(uniTot)} (GTT ${fmtGiB(d.gtt_used_bytes)})`;
-        } else if (d.mem_total_bytes) {
-          memLine = `${fmtGiB(d.mem_used_bytes)} / ${fmtGiB(d.mem_total_bytes)}`;
-        } else if (d.extra?.fw_version) {
-          memLine = `FW ${d.extra.fw_version}`;
-        }
-        const tailParts = [];
-        if (d.power_w != null) tailParts.push(`${d.power_w.toFixed(1)}W`);
-        if (d.temp_c != null) tailParts.push(`${d.temp_c.toFixed(1)}C`);
-        if (d.clock_mhz != null) tailParts.push(`SCLK ${d.clock_mhz}MHz`);
-        if (d.swap_used_bytes != null) tailParts.push(`Swap ${fmtGiB(d.swap_used_bytes)}`);
-        return `
-          <div class="kpi-card">
-            <div class="kpi-label">${escapeHtml(d.device_id)} · ${escapeHtml(d.name)}</div>
-            <div class="kpi-value">${escapeHtml(utilStr)}</div>
-            <div class="kpi-sub">${escapeHtml(memLine)}</div>
-            <div class="kpi-sub">${escapeHtml(tailParts.join(" · "))}</div>
-          </div>
-        `;
-      })
-      .join("");
+
+    if (host) {
+      const swapWarn = (host.swap_used_bytes || 0) > 256 * 1024 ** 2;
+      root.querySelector("#host-strip-card").innerHTML = `
+        <div class="card-header">
+          <h3 class="card-title">Host System Memory &amp; CPU</h3>
+          <span class="badge ${swapWarn ? "badge-red" : "badge-green"}">${swapWarn ? "Swap Active" : "Healthy"}</span>
+        </div>
+        <div class="tl-insp-grid">
+          <div><span class="muted">CPU</span><strong class="mono">${host.util_compute_pct ?? 0}% (${escapeHtml(host.name)})</strong></div>
+          <div><span class="muted">System RAM</span><strong class="mono">${fmtGiB(host.mem_used_bytes)} / ${fmtGiB(host.mem_total_bytes)}</strong></div>
+          <div><span class="muted">Swap Used</span><strong class="mono" style="color:${swapWarn ? "var(--red)" : "var(--text)"};">${fmtGiB(host.swap_used_bytes)}</strong></div>
+        </div>
+      `;
+    }
   }
 
   async function refresh() {
@@ -78,59 +96,37 @@ export async function mountHardwareView(root, ctx) {
     ]);
     renderCards(devices);
 
-    const byDev = {};
-    for (const row of history) {
-      (byDev[row.device_id] ||= []).push(row);
-    }
+    const gpus = history.filter((r) => r.kind === "gpu");
+    setDualAxisOption(
+      utilPwrChart,
+      [{ name: "GPU Compute %", color: "#3fb950", area: true, data: gpus.map((r) => [r.timestamp_ms, r.util_compute_pct]) }],
+      [{ name: "Power (W)", color: "#d29922", data: gpus.map((r) => [r.timestamp_ms, r.power_w]) }],
+      "%",
+      "W",
+      { leftMax: 100 }
+    );
 
-    const utilSeries = [];
-    const memSeries = [];
-    const pwrSeries = [];
-    const tempSeries = [];
-
-    for (const [devId, rows] of Object.entries(byDev)) {
-      if (rows.some((r) => r.util_compute_pct != null)) {
-        utilSeries.push({
-          name: devId,
+    const memTotalGiB = gpus.length
+      ? Math.ceil(((gpus[0].mem_total_bytes || 0) + (gpus[0].gtt_total_bytes || 0)) / 1024 ** 3)
+      : null;
+    setDualAxisOption(
+      memTempChart,
+      [
+        {
+          name: "GPU Mem (GiB)",
+          color: "#58a6ff",
           area: true,
-          data: rows.map((r) => [r.timestamp_ms, r.util_compute_pct]),
-        });
-      }
-      if (rows.some((r) => r.gtt_total_bytes)) {
-        memSeries.push({
-          name: `${devId} VRAM+GTT`,
-          area: true,
-          data: rows.map((r) => [
+          data: gpus.map((r) => [
             r.timestamp_ms,
             +(((r.mem_used_bytes || 0) + (r.gtt_used_bytes || 0)) / 1024 ** 3).toFixed(2),
           ]),
-        });
-      } else if (rows.some((r) => r.mem_total_bytes)) {
-        memSeries.push({
-          name: `${devId} Mem`,
-          data: rows.map((r) => [r.timestamp_ms, +((r.mem_used_bytes || 0) / 1024 ** 3).toFixed(2)]),
-        });
-      }
-      if (rows.some((r) => r.power_w != null)) {
-        pwrSeries.push({
-          name: devId,
-          color: "#fbbf24",
-          data: rows.map((r) => [r.timestamp_ms, r.power_w]),
-        });
-      }
-      if (rows.some((r) => r.temp_c != null)) {
-        tempSeries.push({
-          name: devId,
-          color: "#f87171",
-          data: rows.map((r) => [r.timestamp_ms, r.temp_c]),
-        });
-      }
-    }
-
-    setTimeSeriesOption(utilChart, utilSeries, "%");
-    setTimeSeriesOption(memChart, memSeries, "GiB");
-    setTimeSeriesOption(pwrChart, pwrSeries, "W");
-    setTimeSeriesOption(tempChart, tempSeries, "C");
+        },
+      ],
+      [{ name: "Temp (°C)", color: "#f85149", dashed: true, data: gpus.map((r) => [r.timestamp_ms, r.temp_c]) }],
+      " GiB",
+      "°C",
+      { leftMax: memTotalGiB }
+    );
   }
 
   await refresh();

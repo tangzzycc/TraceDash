@@ -143,6 +143,10 @@ def test_server_full_lifecycle(tmp_path: Path) -> None:
         raw_name = Path(prof["trace_files"][0]).name
         assert tc.get(f"/api/profiles/{prof['profile_id']}/raw/{raw_name}").status_code == 200
         assert tc.get(f"/api/profiles/{prof['profile_id']}/raw/../etc/passwd").status_code == 404
+        tl_resp = tc.get(f"/api/profiles/{prof['profile_id']}/timeline")
+        assert tl_resp.status_code == 200
+        assert tl_resp.json()["has_gpu_events"] is True
+        assert len(tl_resp.json()["tracks"]) >= 1
 
         # Offline trace import + A/B diff.
         trace_bytes = gzip.compress(

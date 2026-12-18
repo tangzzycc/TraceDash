@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>TraceDash — Inference Ops & Kernel Profiler</title>
+  <title>TraceDash — GPU &amp; vLLM Profiler</title>
   <link rel="stylesheet" href="/css/app.css" />
   <script src="/vendor/echarts.min.js"></script>
 </head>
@@ -14,64 +14,63 @@
         <div class="brand-mark">TD</div>
         <div>
           <div class="brand-title">TraceDash</div>
-          <div class="brand-sub">Ops &amp; Kernel Profiler</div>
+          <div class="brand-sub">GPU Ops &amp; Kernel Trace</div>
         </div>
+      </div>
+
+      <div class="nav-section">
+        <div class="nav-heading-row">
+          <span class="nav-heading">vLLM SERVERS</span>
+          <button id="btn-add-instance" class="btn-icon" title="Add vLLM server">+</button>
+        </div>
+        <div id="instance-list" class="instance-list"></div>
+      </div>
+
+      <div class="nav-section" id="vllm-subtabs" style="display:none;">
+        <div class="nav-heading">ENGINE VIEWS</div>
+        <button class="nav-item active" data-view="vllm_overview">
+          <span class="dot dot-green"></span>Overview
+        </button>
+        <button class="nav-item" data-view="vllm_profiler">
+          <span class="dot dot-amber"></span>Timeline Profiler
+        </button>
       </div>
 
       <div class="nav-section">
         <div class="nav-heading">SYSTEM</div>
         <button class="nav-item" data-view="hardware">
-          <span class="dot dot-cyan"></span>Hardware Cluster
+          <span class="dot dot-cyan"></span>GPU Telemetry
         </button>
         <button class="nav-item" data-view="trace_lab">
-          <span class="dot dot-purple"></span>Offline Trace Lab
-        </button>
-      </div>
-
-      <div class="nav-section">
-        <div class="nav-heading-row">
-          <span class="nav-heading">vLLM INSTANCES</span>
-          <button id="btn-add-instance" class="btn-icon" title="Add vLLM instance">+</button>
-        </div>
-        <div id="instance-list" class="instance-list"></div>
-      </div>
-
-      <div class="nav-section nav-subtabs" id="vllm-subtabs" style="display:none;">
-        <div class="nav-heading">ACTIVE ENGINE VIEWS</div>
-        <button class="nav-item active" data-view="vllm_overview">
-          <span class="dot dot-green"></span>vLLM Overview
-        </button>
-        <button class="nav-item" data-view="vllm_profiler">
-          <span class="dot dot-amber"></span>Request &amp; Kernel Profiler
+          <span class="dot dot-purple"></span>Trace Lab &amp; Diff
         </button>
       </div>
 
       <div class="sidebar-footer">
         <div class="ws-pill">
           <span id="ws-dot" class="dot dot-muted"></span>
-          <span id="ws-label">Connecting...</span>
+          <span id="ws-label">Connecting</span>
         </div>
-        <div class="version-note">v0.1 · vLLM Core</div>
+        <span>v0.1</span>
       </div>
     </aside>
 
     <main class="main">
       <header class="topbar">
         <div id="hw-strip" class="hw-strip">
-          <span class="muted">Probing local hardware...</span>
+          <span class="muted">Connecting to GPU telemetry...</span>
         </div>
-        <div class="topbar-controls">
+        <div class="btn-row">
           <select id="range-select" class="select-sm" title="Time window">
-            <option value="5m">Last 5m</option>
-            <option value="15m" selected>Last 15m</option>
-            <option value="1h">Last 1h</option>
-            <option value="6h">Last 6h</option>
+            <option value="5m">5m</option>
+            <option value="15m" selected>15m</option>
+            <option value="1h">1h</option>
+            <option value="6h">6h</option>
           </select>
         </div>
       </header>
 
       <div id="alert-bar" class="alert-bar" style="display:none;"></div>
-
       <section id="view-container" class="view-container"></section>
     </main>
   </div>
@@ -89,15 +88,15 @@
         </label>
         <label>
           <span>Display Name (optional)</span>
-          <input type="text" name="name" placeholder="vLLM Qwen3.5-4B (gfx1151)" />
+          <input type="text" name="name" placeholder="vLLM Qwen3.5-4B" />
         </label>
         <label>
-          <span>torch_profiler_dir (optional, required for on-demand profiling)</span>
+          <span>torch_profiler_dir (optional)</span>
           <input type="text" name="profiler_dir" placeholder="/tmp/tracedash_traces" />
         </label>
         <div class="modal-actions">
           <button type="button" id="btn-cancel-modal" class="btn btn-secondary">Cancel</button>
-          <button type="submit" class="btn btn-primary">Add Instance</button>
+          <button type="submit" class="btn btn-primary">Add</button>
         </div>
       </form>
     </div>
