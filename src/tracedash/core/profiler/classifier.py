@@ -1,0 +1,84 @@
+"""Semantic classification rules for CUDA and ROCm GPU kernels."""
+
+from __future__ import annotations
+
+import re
+
+KERNEL_CATEGORIES: tuple[str, ...] = (
+    "GEMM / MatMul",
+    "Attention",
+    "Convolution",
+    "Triton Custom",
+    "Norm & Elementwise",
+    "Memory Copy / Memset",
+    "Collective Comm",
+    "Other",
+)
+
+_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "Collective Comm",
+        re.compile(r"nccl|rccl|all_?reduce|all_?gather|reduce_?scatter|broadcast_kernel", re.I),
+    ),
+    (
+        "Memory Copy / Memset",
+        re.compile(
+            r"^(memcpy|memset)|hipmemcpy|cudamemcpy|copy_kernel|cat_?kernel|index_select|"
+            r"scatter_?kernel|gather_?kernel|transpose_?kernel|contiguous|fill_?kernel",
+            re.I,
+        ),
+    ),
+    (
+        "Attention",
+        re.compile(
+            r"flash_?attn|fmha|attn_fwd|attn_bwd|sdpa|paged_?attention|aotriton.*attn|"
+            r"fused_attention|xformers|flashinfer|mla_|short_kv",
+            re.I,
+        ),
+    ),
+    (
+        "Convolution",
+        re.compile(
+            r"miopen|cudnn.*conv|naive_conv|implicitgemm|conv1d|conv2d|conv3d|"
+            r"conv_transpose|ck::tensor_operation.*conv|im2col|col2im|winograd",
+            re.I,
+        ),
+    ),
+    (
+        "GEMM / MatMul",
+        re.compile(
+            r"cijk_|rocblas|cublas|cutlass|gemm|gemv|matmul|wvsplitk|wmma|mfma|"
+            r"bmm_|addmm|marlin|awq|gptq|fp8_scaled_mm|ck::tensor_operation.*gemm",
+            re.I,
+        ),
+    ),
+    (
+        "Triton Custom",
+        re.compile(
+            r"triton_|_triton_|fused_snake|codec_nucleus|update_cnn_cache|"
+            r"fused_qkv|fused_residual|rotary_embedding|reshape_and_cache|silu_and_mul|"
+            r"rms_norm_kernel|fused_add_rms_norm",
+            re.I,
+        ),
+    ),
+    (
+        "Norm & Elementwise",
+        re.compile(
+            r"elementwise|vectorized_elementwise|unrolled_elementwise|layer_?norm|"
+            r"rms_?norm|group_?norm|batch_?norm|softmax|topk|radix_?sort|bitonic|"
+            r"silu|gelu|relu|mish|tanh|sigmoid|reduce_kernel|argmax|multinomial",
+            re.I,
+        ),
+    ),
+)
+
+
+def classify_kernel(name: str, cat: str = "") -> str:
+    """Classify a raw GPU kernel or memcpy/memset event into a high-level category."""
+    cat_low = cat.lower()
+    if cat_low in ("gpu_memcpy", "gpu_memset"):
+        return "Memory Copy / Memset"
+    for category, pattern in _RULES:
+        if pattern.search(name):
+            return category
+    return "Other"
