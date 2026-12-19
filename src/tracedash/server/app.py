@@ -18,10 +18,12 @@ from fastapi.staticfiles import StaticFiles
 from tracedash import __version__
 from tracedash.config import Settings
 from tracedash.core.hardware import HardwareCollector
+from tracedash.core.kernel_lab import KernelCaptureRunner
 from tracedash.core.models import AlertItem, InstanceConfig
 from tracedash.core.profiler import ProfileOrchestrator
 from tracedash.core.store import TelemetryStore
 from tracedash.engines import EngineRegistry, default_registry
+from tracedash.server.kernel_routes import build_kernel_router
 from tracedash.server.routes import build_router
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -41,6 +43,7 @@ class TraceDashState:
         self.settings = settings
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
         self.settings.imported_traces_dir.mkdir(parents=True, exist_ok=True)
+        self.settings.kernel_captures_dir.mkdir(parents=True, exist_ok=True)
         self.store = TelemetryStore(
             settings.db_path,
             ring_capacity=settings.ring_capacity,
@@ -55,6 +58,7 @@ class TraceDashState:
             self.store,
             on_profile_state_change=self._set_high_freq_hardware,
         )
+        self.kernel_runner = KernelCaptureRunner(self.settings.kernel_captures_dir, self.store)
         self._bg_tasks: list[asyncio.Task[None]] = []
 
     def _set_high_freq_hardware(self, active: bool) -> None:
@@ -276,6 +280,7 @@ def create_app(
         allow_headers=["*"],
     )
     app.include_router(build_router())
+    app.include_router(build_kernel_router())
 
     if WEB_DIR.is_dir():
         for subdir in ("css", "js", "vendor", "fonts"):

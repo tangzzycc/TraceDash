@@ -1,0 +1,280 @@
+"""Unit & API integration tests for standalone Kernel Lab (rocprofv3 ATT profiler)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from tracedash.config import Settings
+from tracedash.core.hardware import HardwareCollector
+from tracedash.core.kernel_lab.analysis import (
+    TOKEN_ID_IMMED,
+    TOKEN_ID_MATRIX,
+    TOKEN_ID_VALU,
+    TOKEN_ID_VMEM,
+    apply_custom_token_type,
+    build_waitcnt_dependencies,
+    classify_isa_mnemonic,
+    compute_hidden_latency_for_simd,
+)
+from tracedash.core.kernel_lab.att_parser import (
+    discover_att_dispatches,
+    load_dispatch_overview,
+    load_dispatch_wave,
+)
+from tracedash.server.app import create_app
+
+
+def _make_synthetic_att_dir(root: Path) -> Path:
+    disp = root / "ui_output_agent_4896_dispatch_7"
+    disp.mkdir(parents=True, exist_ok=True)
+
+    # Source snapshot
+    src_file = disp / "source_0_demo_kernel.py"
+    src_file.write_text(
+        "@triton.jit\n"
+        "def demo_kernel(x, y):\n"
+        "    a = tl.load(x)\n"
+        "    b = a * 2\n"
+        "    tl.store(y, b)\n",
+        encoding="utf-8",
+    )
+    (disp / "snapshots.json").write_text(
+        json.dumps({"/": {"tmp": {"demo_kernel.py": "source_0_demo_kernel.py"}}}),
+        encoding="utf-8",
+    )
+
+    # filenames.json
+    (disp / "filenames.json").write_text(
+        json.dumps(
+            {
+                "gfxip": 11,
+                "gfxv": "navi",
+                "counter_names": [],
+                "wave_filenames": {
+                    "0": {
+                        "0": {
+                            "0": {"0": ["se0_sm0_sl0_wv0.json", 100, 320]},
+                            "1": {"0": ["se0_sm0_sl1_wv0.json", 100, 310]},
+                        }
+                    }
+                },
+                "other_simd_filenames": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # code.json: [ISA, _, LineNumber, Source, Codeobj, Vaddr, Hit, Latency, Stall, Idle]
+    code_rows = [
+        ["; demo_kernel", 0, 0, "", 1, 4096, 0, 0, 0, 0],
+        [".LBB0_1:", 0, 1, "", 1, 4100, 0, 0, 0, 0],
+        [
+            "buffer_load_b128 v[0:3], v4, s[0:3], 0 offen",
+            0, 2, "/tmp/demo_kernel.py:3", 1, 4104, 2, 20, 0, 0,
+        ],
+        ["s_waitcnt vmcnt(0)", 0, 3, "/tmp/demo_kernel.py:3", 1, 4112, 2, 160, 150, 0],
+        [
+            "v_wmma_f32_16x16x16_bf16 v[8:15], v[0:7], v[0:7], v[8:15]",
+            0, 4, "/tmp/demo_kernel.py:4", 1, 4116, 2, 80, 0, 0,
+        ],
+        [
+            "global_store_b128 v[4:5], v[8:11], off",
+            0, 5, "/tmp/demo_kernel.py:5", 1, 4124, 2, 20, 0, 0,
+        ],
+    ]
+    (disp / "code.json").write_text(
+        json.dumps({"code": code_rows, "version": "3.1.0"}), encoding="utf-8"
+    )
+
+    # Wave 0 runs buffer_load, then long WMMA [120..200], then store
+    wv0 = {
+        "wave": {
+            "id": 0,
+            "cu": 1,
+            "simd": 0,
+            "slot": 0,
+            "begin": 100,
+            "end": 320,
+            "instructions": [
+                [100, TOKEN_ID_VMEM, 0, 10, 2],
+                [110, TOKEN_ID_IMMED, 5, 10, 3],
+                [120, TOKEN_ID_VALU, 0, 80, 4],  # upgraded to MATRIX by custom token type!
+                [210, TOKEN_ID_VMEM, 0, 10, 5],
+            ],
+            "timeline": [[2, 10], [4, 5], [2, 85], [1, 120]],
+            "waitcnt": [],  # leave empty to exercise waitcnt_gfx10 fallback
+        }
+    }
+    (disp / "se0_sm0_sl0_wv0.json").write_text(json.dumps(wv0), encoding="utf-8")
+
+    # Wave 1 stalls on s_waitcnt [120..200] directly overlapping Wave 0's WMMA -> hidden!
+    wv1 = {
+        "wave": {
+            "id": 0,
+            "cu": 1,
+            "simd": 0,
+            "slot": 1,
+            "begin": 100,
+            "end": 310,
+            "instructions": [
+                [100, TOKEN_ID_VMEM, 0, 10, 2],
+                [120, TOKEN_ID_IMMED, 75, 80, 3],
+                [200, TOKEN_ID_VALU, 0, 40, 4],
+                [250, TOKEN_ID_VMEM, 0, 10, 5],
+            ],
+            "timeline": [[2, 10], [4, 75], [2, 55], [1, 70]],
+            "waitcnt": [[3, [[2, 0]]]],
+        }
+    }
+    (disp / "se0_sm0_sl1_wv0.json").write_text(json.dumps(wv1), encoding="utf-8")
+
+    # occupancy.json & wstates2.json
+    (disp / "occupancy.json").write_text(
+        json.dumps(
+            {
+                "dispatches": {"7": "demo_kernel"},
+                "0": [
+                    [100, 1, 0, 0, 1, 7],
+                    [100, 1, 0, 1, 1, 7],
+                    [310, 1, 0, 1, 0, 7],
+                    [320, 1, 0, 0, 0, 7],
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (disp / "wstates2.json").write_text(
+        json.dumps({"time": [100, 150, 200, 300], "state": [2, 1, 2, 0]}),
+        encoding="utf-8",
+    )
+    (disp / "wstates4.json").write_text(
+        json.dumps({"time": [100, 150, 200, 300], "state": [0, 1, 0, 0]}),
+        encoding="utf-8",
+    )
+
+    # Optional sibling PMC CSV
+    (root / "pmc_counter_collection.csv").write_text(
+        "Dispatch_Id,Kernel_Name,Grid_Size,Workgroup_Size,LDS_Block_Size,Scratch_Size,VGPR_Count,SGPR_Count,Counter_Name,Counter_Value,Start_Timestamp,End_Timestamp\n"
+        "7,demo_kernel,64,64,4096,0,32,64,SQ_WAVES,64,1000,15000\n"
+        "7,demo_kernel,64,64,4096,0,32,64,SQ_INSTS_VALU,12800,1000,15000\n",
+        encoding="utf-8",
+    )
+    return disp
+
+
+def test_isa_classification_and_matrix_upgrade() -> None:
+    wmma = "v_wmma_f32_16x16x16_bf16 v[0:7], v[8:15], v[16:23], v[0:7]"
+    assert classify_isa_mnemonic(wmma) == "matrix"
+    assert classify_isa_mnemonic("ds_store_b128 v76, v[178:181]") == "lds"
+    assert classify_isa_mnemonic("buffer_load_b128 v[0:3], v4, s[0:3], 0") == "memory"
+    assert classify_isa_mnemonic("s_waitcnt vmcnt(0) lgkmcnt(0)") == "wait"
+    assert classify_isa_mnemonic("s_cbranch_scc0 .LBB0_2") == "branch"
+    assert classify_isa_mnemonic(".LBB0_1:") == "label"
+    assert classify_isa_mnemonic("; comment") == "comment"
+    assert apply_custom_token_type(TOKEN_ID_VALU, wmma) == TOKEN_ID_MATRIX
+    assert apply_custom_token_type(TOKEN_ID_VALU, "v_add_f32 v0, v1, v2") == TOKEN_ID_VALU
+
+
+def test_hidden_latency_and_waitcnt_algorithms() -> None:
+    # Wave 0 runs WMMA [100..200]; Wave 1 stalls on IMMED [100..180]
+    waves = [
+        {"begin": 100, "tokens": [(100, TOKEN_ID_MATRIX, 0, 100, 10)]},
+        {"begin": 100, "tokens": [(100, TOKEN_ID_IMMED, 70, 80, 20)]},
+    ]
+    hl = compute_hidden_latency_for_simd(waves)
+    assert hl[20].stall == 70
+    assert hl[20].issue == 10
+    assert hl[20].total == 80
+    # WMMA never hides its own issue cycles
+    assert hl[10].issue == 0
+
+    # Waitcnt fallback simulation on gfx10/11
+    code_by_line = {
+        2: "buffer_load_b128 v[0:3], v4, s[0:3], 0",
+        3: "ds_load_b128 v[4:7], v8",
+        4: "s_waitcnt vmcnt(0) lgkmcnt(0)",
+    }
+    toks = [
+        (10, TOKEN_ID_VMEM, 0, 4, 2),
+        (14, 5, 0, 4, 3),
+        (18, TOKEN_ID_IMMED, 40, 42, 4),
+    ]
+    edges = build_waitcnt_dependencies(toks, code_by_line)
+    assert edges == [{"wait_line": 4, "sources": [2, 3]}]
+
+
+def test_att_parser_overview_and_wave(tmp_path: Path) -> None:
+    disp = _make_synthetic_att_dir(tmp_path)
+    found = discover_att_dispatches(tmp_path)
+    assert len(found) == 1
+    assert found[0]["short_name"] == "demo_kernel"
+    assert found[0]["vgpr_count"] == 32
+    assert found[0]["has_source_snapshots"] is True
+    assert found[0]["has_pmc"] is True
+
+    ov = load_dispatch_overview(disp)
+    assert ov["summary"]["has_source_correlation"] is True
+    assert ov["summary"]["total_hidden"] > 0
+    assert ov["summary"]["total_nonhidden"] < ov["summary"]["total_cycles"]
+    assert ov["flamegraph"]["mode"] == "source"
+    assert ov["flamegraph"]["root"]["total"] == ov["summary"]["total_cycles"]
+    assert ov["occupancy"]["peak_waves"] == 2
+    assert ov["pmc"]["derived"]["VALU_per_wave"] == 200.0
+
+    # Wave endpoint upgrades v_wmma to MATRIX lane and computes waitcnt fallback
+    wv = load_dispatch_wave(disp, se=0, simd=0, slot=0, wid=0)
+    util_names = [u["name"] for u in wv["util_lanes"]]
+    assert "MATRIX" in util_names
+    assert wv["waitcnt"] == [{"wait_line": 3, "sources": [2]}]
+
+
+def test_kernel_lab_api_import_inspect_and_safe_delete(tmp_path: Path) -> None:
+    ext_dir = tmp_path / "external_att"
+    disp = _make_synthetic_att_dir(ext_dir)
+
+    settings = Settings(data_dir=tmp_path / "data")
+    app = create_app(
+        settings,
+        hardware=HardwareCollector(probes=[]),
+        start_collectors=False,
+    )
+    with TestClient(app) as client:
+        # Works with zero vLLM / vLLM-Omni instances registered
+        assert client.get("/api/instances").json() == []
+
+        env = client.get("/api/kernel-lab/env")
+        assert env.status_code == 200
+        assert len(env.json()["presets"]) >= 3
+
+        scan = client.get("/api/kernel-lab/scan-dir", params={"path": str(ext_dir)})
+        assert scan.status_code == 200
+        assert scan.json()["total"] == 1
+
+        imp = client.post("/api/kernel-lab/import-dir", json={"path": str(ext_dir)})
+        assert imp.status_code == 200
+        cap_id = imp.json()["capture_id"]
+
+        # Idempotent re-import reuses same capture_id
+        imp2 = client.post("/api/kernel-lab/import-dir", json={"path": str(ext_dir)})
+        assert imp2.status_code == 200
+        assert imp2.json()["capture_id"] == cap_id
+
+        ov = client.get(f"/api/kernel-lab/captures/{cap_id}/dispatches/{disp.name}/overview")
+        assert ov.status_code == 200
+        assert ov.json()["summary"]["total_cycles"] == 280
+
+        wv = client.get(
+            f"/api/kernel-lab/captures/{cap_id}/dispatches/{disp.name}/wave",
+            params={"se": 0, "simd": 0, "slot": 0, "wid": 0},
+        )
+        assert wv.status_code == 200
+        assert len(wv.json()["lanes"]) == 2
+
+        # Safe delete removes DB record WITHOUT touching external ATT directory!
+        del_r = client.delete(f"/api/kernel-lab/captures/{cap_id}")
+        assert del_r.status_code == 200
+        assert (disp / "filenames.json").is_file()
+        assert client.get(f"/api/kernel-lab/captures/{cap_id}").status_code == 404

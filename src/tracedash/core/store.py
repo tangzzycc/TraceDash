@@ -104,6 +104,23 @@ CREATE TABLE IF NOT EXISTS otlp_spans (
 );
 CREATE INDEX IF NOT EXISTS idx_otlp_req ON otlp_spans(request_id, start_ns);
 CREATE INDEX IF NOT EXISTS idx_otlp_trace ON otlp_spans(trace_id, start_ns);
+
+CREATE TABLE IF NOT EXISTS kernel_captures (
+    capture_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    dir_path TEXT NOT NULL,
+    command TEXT NOT NULL DEFAULT '',
+    kernel_regex TEXT NOT NULL DEFAULT '',
+    created_ms INTEGER NOT NULL,
+    finished_ms INTEGER,
+    dispatches_json TEXT NOT NULL DEFAULT '[]',
+    log_tail TEXT NOT NULL DEFAULT '',
+    error_message TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_kernel_captures_created
+    ON kernel_captures(created_ms DESC);
 """
 
 
@@ -597,6 +614,73 @@ class TelemetryStore:
             )
             for r in rows
         ]
+
+    # -- Standalone Kernel Lab captures --
+
+    def save_kernel_capture(self, rec: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO kernel_captures (
+                    capture_id, name, mode, status, dir_path, command, kernel_regex,
+                    created_ms, finished_ms, dispatches_json, log_tail, error_message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec["capture_id"],
+                    rec["name"],
+                    rec["mode"],
+                    rec["status"],
+                    rec["dir_path"],
+                    rec.get("command") or "",
+                    rec.get("kernel_regex") or "",
+                    int(rec["created_ms"]),
+                    rec.get("finished_ms"),
+                    json.dumps(rec.get("dispatches") or []),
+                    rec.get("log_tail") or "",
+                    rec.get("error_message"),
+                ),
+            )
+            self._conn.commit()
+
+    def get_kernel_capture(self, capture_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM kernel_captures WHERE capture_id = ?", (capture_id,)
+            ).fetchone()
+        return self._row_to_kernel_capture(row) if row is not None else None
+
+    def list_kernel_captures(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM kernel_captures ORDER BY created_ms DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [self._row_to_kernel_capture(r) for r in rows]
+
+    def delete_kernel_capture(self, capture_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM kernel_captures WHERE capture_id = ?", (capture_id,)
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    @staticmethod
+    def _row_to_kernel_capture(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "capture_id": row["capture_id"],
+            "name": row["name"],
+            "mode": row["mode"],
+            "status": row["status"],
+            "dir_path": row["dir_path"],
+            "command": row["command"],
+            "kernel_regex": row["kernel_regex"],
+            "created_ms": row["created_ms"],
+            "finished_ms": row["finished_ms"],
+            "dispatches": json.loads(row["dispatches_json"] or "[]"),
+            "log_tail": row["log_tail"],
+            "error_message": row["error_message"],
+        }
 
     # -- Flush & retention --
 

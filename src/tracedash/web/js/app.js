@@ -3,6 +3,7 @@ import { escapeHtml, fmtGiB } from "./charts.js";
 import { applyTheme, cycleTheme, getLang, getTheme, localizeAlert, t, toggleLang } from "./i18n.js";
 import { mountGuideView } from "./views/guide.js";
 import { mountHardwareView } from "./views/hardware.js";
+import { mountKernelLab } from "./views/kernel_lab.js";
 import { mountOmniOverview } from "./views/omni_overview.js";
 import { mountOmniProfiler } from "./views/omni_profiler.js";
 import { mountTraceLab } from "./views/trace_lab.js";
@@ -200,6 +201,8 @@ async function navigate(viewName, viewOpts = {}) {
 
   if (viewName === "hardware") {
     state.activeViewHandle = await mountHardwareView(viewContainer, ctx);
+  } else if (viewName === "kernel_lab") {
+    state.activeViewHandle = await mountKernelLab(viewContainer, ctx);
   } else if (viewName === "trace_lab") {
     state.activeViewHandle = await mountTraceLab(viewContainer, ctx);
   } else if (viewName === "vllm_overview") {

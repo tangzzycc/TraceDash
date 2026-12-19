@@ -35,3 +35,7 @@ class Settings:
     @property
     def imported_traces_dir(self) -> Path:
         return self.data_dir / "imported_traces"
+
+    @property
+    def kernel_captures_dir(self) -> Path:
+        return self.data_dir / "kernel_captures"
