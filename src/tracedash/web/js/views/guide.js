@@ -13,11 +13,23 @@ import {
   getKernelGuideData,
   getLlmGuideData,
   getOmniGuideData,
+  renderCssTimeline,
 } from "./guide_diagrams.js";
 import { getGlossaryData, getQuickstartData } from "./guide_glossary.js";
 
 function renderPlaybookTab(data, isZh) {
-  const ov = data.overviewDiagram;
+  const ov = data.overview;
+  const walkthroughHtml = (ov.walkthrough || [])
+    .map(
+      (w) => `
+        <div class="kg-walk-item">
+          <strong>${escapeHtml(w.title)}</strong>
+          <p class="term-desc" style="margin:3px 0 0;">${escapeHtml(w.body)}</p>
+        </div>
+      `
+    )
+    .join("");
+
   const casesHtml = (data.cases || [])
     .map((cs) => {
       const codeHtml =
@@ -75,25 +87,27 @@ function renderPlaybookTab(data, isZh) {
               <h3 style="margin:0;">${escapeHtml(cs.title)}</h3>
             </div>
             <div class="kl-lat-toggle">
-              <button type="button" class="btn btn-xs btn-primary" data-vg-mode="both">${isZh ? "上下对照" : "Compare"}</button>
+              <button type="button" class="btn btn-xs btn-primary" data-vg-mode="both">${isZh ? "并排对照" : "Compare"}</button>
               <button type="button" class="btn btn-xs btn-secondary" data-vg-mode="before">${isZh ? "优化前" : "Before"}</button>
               <button type="button" class="btn btn-xs btn-secondary" data-vg-mode="after">${isZh ? "优化后" : "After"}</button>
             </div>
           </div>
           <p class="term-desc" style="margin:0;">${escapeHtml(cs.summary)}</p>
           ${codeHtml}
-          <div class="kg-svg-pair">
+          <div class="kg-tl-compare" data-vg-compare="both">
             <div class="kg-svg-block" data-vg-panel="before">
               <div class="kg-panel-cap kg-cap-bad">${escapeHtml(cs.beforeTitle)}</div>
-              ${cs.beforeSvg}
+              ${renderCssTimeline(cs.beforeDiagram)}
             </div>
             <div class="kg-svg-block" data-vg-panel="after">
               <div class="kg-panel-cap kg-cap-good">${escapeHtml(cs.afterTitle)}</div>
-              ${cs.afterSvg}
+              ${renderCssTimeline(cs.afterDiagram)}
             </div>
           </div>
-          ${metricsHtml}
-          <div class="kg-takeaway">${escapeHtml(cs.takeaway)}</div>
+          <div class="kg-case-footer">
+            ${metricsHtml}
+            <div class="kg-takeaway">${escapeHtml(cs.takeaway)}</div>
+          </div>
         </div>
       `;
     })
@@ -114,13 +128,13 @@ function renderPlaybookTab(data, isZh) {
           <h3 style="margin:0;">${escapeHtml(ov.title)}</h3>
         </div>
         <p class="term-desc" style="margin:0;">${escapeHtml(ov.caption)}</p>
-        ${ov.svg}
-        <div style="display:flex;flex-direction:column;gap:6px;margin-top:4px;">
-          ${(ov.steps || []).map((s) => `<p class="term-desc" style="color:var(--text-secondary);margin:0;">${escapeHtml(s)}</p>`).join("")}
+        <div class="kg-overview-split">
+          <div class="kg-overview-left">${renderCssTimeline(ov.diagram)}</div>
+          <div class="kg-overview-right">${walkthroughHtml}</div>
         </div>
       </div>
 
-      <h2 class="guide-h2">${isZh ? "二、典型优化前后对比实战案例（可切换 Before / After）" : "2. Concrete Before / After Optimization Case Studies"}</h2>
+      <h2 class="guide-h2">${isZh ? "二、典型优化前后对比实战案例（支持并排对照 / 单看优化前后）" : "2. Concrete Before / After Optimization Case Studies"}</h2>
       <div class="kg-cases-stack">${casesHtml}</div>
     </div>
   `;
@@ -380,6 +394,7 @@ export async function mountGuideView(container, ctx = {}) {
     // Interactive Before / After / Compare toggles on every diagram case study
     container.querySelectorAll(".kg-case-card").forEach((card) => {
       const btns = card.querySelectorAll("[data-vg-mode]");
+      const compareEl = card.querySelector("[data-vg-compare]");
       const beforePanel = card.querySelector('[data-vg-panel="before"]');
       const afterPanel = card.querySelector('[data-vg-panel="after"]');
       btns.forEach((btn) => {
@@ -390,6 +405,7 @@ export async function mountGuideView(container, ctx = {}) {
             b.classList.toggle("btn-primary", on);
             b.classList.toggle("btn-secondary", !on);
           });
+          if (compareEl) compareEl.dataset.vgCompare = mode;
           if (beforePanel) beforePanel.style.display = mode === "after" ? "none" : "flex";
           if (afterPanel) afterPanel.style.display = mode === "before" ? "none" : "flex";
         });
