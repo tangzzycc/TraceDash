@@ -1607,4 +1607,48 @@ kbd {
 [data-theme="daylight"] .kl-src-fn { color: #0369a1; }
 [data-theme="daylight"] .kl-src-num { color: #b45309; }
 
+/* Kernel Guide Visual Annotated SVG Case Studies */
+.kg-cases-stack { display: flex; flex-direction: column; gap: 14px; }
+.kg-case-card { gap: 10px; }
+.kg-svg-pair { display: flex; flex-direction: column; gap: 10px; }
+.kg-svg-block { display: flex; flex-direction: column; gap: 5px; }
+.kg-panel-cap {
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 6px;
+  width: fit-content;
+}
+.kg-cap-bad { background: var(--red-soft); color: var(--red); }
+.kg-cap-good { background: var(--green-soft); color: var(--green); }
+.kg-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.kg-svg-ruler { font: 500 10.5px var(--font-mono); fill: var(--muted); }
+.kg-svg-lbl { font: 600 11px var(--font-mono); fill: var(--text); }
+.kg-svg-code { font: 600 11px var(--font-mono); }
+.kg-svg-dark { font: 700 11px var(--font-mono); fill: #0f172a; }
+.kg-svg-light { font: 700 11px var(--font-mono); fill: var(--text); }
+.kg-svg-warn { font: 700 11.5px var(--font-sans); fill: #f87171; }
+.kg-svg-ok { font: 700 11.5px var(--font-sans); fill: #34d399; }
+.kg-svg-accent { font: 700 11.5px var(--font-sans); fill: var(--accent); }
+.kg-svg-foot { font: 500 11px var(--font-sans); fill: var(--muted); }
+[data-theme="daylight"] .kg-svg-warn { fill: #dc2626; }
+[data-theme="daylight"] .kg-svg-ok { fill: #059669; }
+.kg-takeaway {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--accent-soft);
+  border-left: 3px solid var(--accent);
+  padding: 8px 12px;
+  border-radius: 0 8px 8px 0;
+  line-height: 1.55;
+}
+
+
 

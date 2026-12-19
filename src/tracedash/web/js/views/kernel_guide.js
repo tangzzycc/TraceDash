@@ -42,7 +42,7 @@ const CONTENT = {
       },
     ],
 
-    sec_views: "二、怎么读懂 3 种周期级时间轴视图（为什么横轴是 cycles 而不是 ms？）",
+    sec_views: "三、怎么读懂 3 种周期级时间轴视图（为什么横轴是 cycles 而不是 ms？）",
     views_intro:
       "GPU 在不同温度/功耗下频率（SCLK）会动态波动，毫秒数会漂移；但硬件流水线执行一条指令需要几个时钟周期（Clock Cycles）是确定的。因此微架构剖析统一以 cycles 为横轴，并提供 3 种互补视图：",
     views: [
@@ -74,7 +74,7 @@ const CONTENT = {
       "⑤ 切到「占用率 & Wave 状态」看天花板：查看顶部的「硬件占用率瓶颈分解」，一眼确认是 VGPR、LDS 还是 Workgroup 大小把并发 Wave 卡死了（例如 gfx1151 上 VGPR=256 会把上限从 16 Waves/SIMD 压到 5，LDS=24.8 KiB 更会压到 2）。",
     ],
 
-    sec_shortcuts: "三、时间轴与 ISA 视图交互快捷键",
+    sec_shortcuts: "四、时间轴与 ISA 视图交互快捷键",
     shortcuts: [
       { keys: ["滚轮"], desc: "以鼠标位置为中心无级缩放时钟周期（可放大至单周期 1 cyc）" },
       { keys: ["W", "S"], desc: "聚焦画布后，快速放大 / 缩小当前周期视口" },
@@ -88,7 +88,7 @@ const CONTENT = {
       { keys: ["← N mem", "→ #wait"], desc: "点击 ISA 表格最右列依赖徽标，沿 Waitcnt 链在等待指令与访存指令间跳转" },
     ],
 
-    sec_arch_terms: "四、GPU 微架构与 ATT/SQTT 核心术语词典",
+    sec_arch_terms: "五、GPU 微架构与 ATT/SQTT 核心术语词典",
     arch_terms: [
       {
         term: "ATT / SQTT",
@@ -188,7 +188,7 @@ const CONTENT = {
       },
     ],
 
-    sec_isa_terms: "五、AMD RDNA / CDNA 常见 ISA 汇编指令速查（看前缀即懂）",
+    sec_isa_terms: "六、AMD RDNA / CDNA 常见 ISA 汇编指令速查（看前缀即懂）",
     isa_terms: [
       {
         term: "v_wmma_* / v_mfma_*",
@@ -248,7 +248,7 @@ const CONTENT = {
       },
     ],
 
-    sec_triage: "六、单算子典型瓶颈速查决策表（看到现象 → 怎么改代码）",
+    sec_triage: "七、单算子典型瓶颈速查决策表（看到现象 → 怎么改代码）",
     triage_cols: ["你在工作台看到的现象", "微架构根因", "对应 Triton / HIP 代码优化动作"],
     triage_rows: [
       [
@@ -329,7 +329,7 @@ const CONTENT = {
       },
     ],
 
-    sec_views: "2. How to Read the 3 Cycle-Accurate Timeline Views",
+    sec_views: "3. How to Read the 3 Cycle-Accurate Timeline Views",
     views_intro:
       "Because GPU clock frequency (SCLK) fluctuates with power and thermals, microarchitecture profiling measures time in hardware shader cycles rather than milliseconds across 3 complementary views:",
     views: [
@@ -361,7 +361,7 @@ const CONTENT = {
       "5) Check the Occupancy Limiter card: confirm whether VGPR, LDS, or Workgroup size caps active waves/SIMD.",
     ],
 
-    sec_shortcuts: "3. Timeline & ISA Navigation Shortcuts",
+    sec_shortcuts: "4. Timeline & ISA Navigation Shortcuts",
     shortcuts: [
       { keys: ["Wheel"], desc: "Zoom around cursor down to single shader cycles" },
       { keys: ["W", "S"], desc: "Zoom in / out when the wave canvas is focused" },
@@ -375,7 +375,7 @@ const CONTENT = {
       { keys: ["← N mem", "→ #wait"], desc: "Jump along waitcnt dependency chains between waits and memory ops" },
     ],
 
-    sec_arch_terms: "4. GPU Microarchitecture & ATT/SQTT Glossary",
+    sec_arch_terms: "5. GPU Microarchitecture & ATT/SQTT Glossary",
     arch_terms: [
       {
         term: "ATT / SQTT",
@@ -451,7 +451,7 @@ const CONTENT = {
       },
     ],
 
-    sec_isa_terms: "5. Quick AMD RDNA / CDNA ISA Opcode Cheat-Sheet",
+    sec_isa_terms: "6. Quick AMD RDNA / CDNA ISA Opcode Cheat-Sheet",
     isa_terms: [
       {
         term: "v_wmma_* / v_mfma_*",
@@ -503,7 +503,7 @@ const CONTENT = {
       },
     ],
 
-    sec_triage: "6. Single-Kernel Bottleneck Triage Matrix",
+    sec_triage: "7. Single-Kernel Bottleneck Triage Matrix",
     triage_cols: ["Observed Symptom", "Microarch Root Cause", "Triton / HIP Tuning Action"],
     triage_rows: [
       [
@@ -570,8 +570,430 @@ function renderTermCard(item, c) {
   `;
 }
 
-export async function mountKernelGuideView(container) {
+function buildSvgDefs(uid) {
+  return `
+    <defs>
+      <pattern id="stall-hatch-${uid}" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)">
+        <rect width="8" height="8" fill="rgba(239,68,68,0.28)" />
+        <line x1="0" y1="0" x2="0" y2="8" stroke="rgba(239,68,68,0.9)" stroke-width="2.4" />
+      </pattern>
+      <marker id="arrow-amber-${uid}" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b" />
+      </marker>
+    </defs>
+  `;
+}
+
+function buildVisualCaseStudies(isZh) {
+  return [
+    {
+      id: "hidden-latency",
+      badge: isZh ? "最核心概念 · 必须先看懂" : "Core Concept · Read First",
+      title: isZh
+        ? "图解 1：Nonhidden vs Hidden Latency — 同样等 240 cyc，为什么一种算瓶颈、一种不算？"
+        : "Case 1: Nonhidden vs Hidden Latency — Why the Same 240-cyc Stall Can Be Critical or Harmless",
+      summary: isZh
+        ? "GPU 是靠同 SIMD 多条 Wave 轮流上台干活来「藏住」访存延迟的。下面两张图里，Wave 0 都在 40→280 cyc 干等数据（Total 都是 240 cyc），但你把上下一对比，瞬间就懂为什么优化只盯 Nonhidden！"
+        : "GPUs hide memory latency by switching to sibling waves on the same SIMD. In both traces below Wave 0 stalls for 240 cyc (40->280), yet comparing them reveals why only Nonhidden cycles slow down the kernel.",
+      takeaway: isZh
+        ? "结论：左上方「问题态」240 cyc 全是 Nonhidden（整张卡在空转，必须修）；下方「健康态」里 Wave 1 用 WMMA/VALU 把 190 cyc 盖住了（Hidden = 79%），真正暴露在关键路径上的 Nonhidden 只剩 50 cyc！"
+        : "Takeaway: In Before, all 240 cyc are Nonhidden (SIMD sits idle). In After, Wave 1 fills 190 cyc with WMMA/VALU (Hidden 79%), leaving only 50 cyc of exposed Nonhidden latency!",
+      search: "nonhidden hidden latency stall wave wmma valu simd 隐藏延迟 非隐藏 停顿 关键路径",
+      beforeTitle: isZh
+        ? "问题态（Before）：单 Wave 裸等 → 240 cyc 全部暴露为 Nonhidden（算力空转）"
+        : "Before (Bad): Single Wave Stalls Alone -> All 240 cyc Exposed as Nonhidden",
+      afterTitle: isZh
+        ? "健康态（After）：多 Wave 交替发射 → 190 cyc 被 WMMA/VALU 隐藏 (Hidden)，Nonhidden 仅剩 50 cyc"
+        : "After (Good): Sibling Wave Overlaps -> 190 cyc Hidden Behind WMMA/VALU, Only 50 cyc Nonhidden",
+      beforeSvg: `
+        <svg class="kg-svg" viewBox="0 0 860 150" role="img">
+          ${buildSvgDefs("c1b")}
+          <rect x="0" y="0" width="860" height="150" rx="8" fill="var(--tl-bg)" />
+          <rect x="0" y="0" width="860" height="24" rx="8" fill="var(--tl-ruler-bg)" />
+          <rect x="0" y="24" width="126" height="126" fill="var(--tl-label-bg)" />
+          <line x1="126" y1="0" x2="126" y2="150" stroke="var(--tl-divider)" />
+          <line x1="0" y1="24" x2="860" y2="24" stroke="var(--tl-divider)" />
+          ${[0, 100, 200, 300, 400]
+            .map((cyc) => {
+              const x = 136 + (cyc / 400) * 690;
+              return `<line x1="${x}" y1="24" x2="${x}" y2="150" stroke="var(--tl-grid)" /><text x="${x + 4}" y="16" class="kg-svg-ruler">${cyc} cyc</text>`;
+            })
+            .join("")}
+          <text x="10" y="16" class="kg-svg-ruler">SIMD 0</text>
+          <text x="10" y="54" class="kg-svg-lbl">Slot 0 (Wave 0)</text>
+          <text x="10" y="102" class="kg-svg-lbl" opacity="0.6">Slot 1 (无并发波)</text>
+
+          <!-- Wave 0: VMEM load [0..40], Stall [40..280], VALU [280..360] -->
+          <rect x="136" y="34" width="69" height="26" rx="3" fill="#f59e0b" />
+          <text x="142" y="51" class="kg-svg-dark">buffer_load</text>
+          <rect x="205" y="34" width="414" height="26" rx="3" fill="url(#stall-hatch-c1b)" stroke="#ef4444" stroke-width="1.3" />
+          <text x="315" y="51" class="kg-svg-light">s_waitcnt vmcnt(0) — 红斜纹 Stall 240 cyc</text>
+          <rect x="619" y="34" width="138" height="26" rx="3" fill="#22c55e" />
+          <text x="652" y="51" class="kg-svg-dark">v_fma (80 cyc)</text>
+
+          <!-- Wave 0 State strip -->
+          <rect x="136" y="63" width="69" height="6" fill="#22c55e" />
+          <rect x="205" y="63" width="414" height="6" fill="#ef4444" />
+          <rect x="619" y="63" width="138" height="6" fill="#22c55e" />
+
+          <!-- Empty Slot 1 callout -->
+          <rect x="205" y="84" width="414" height="32" rx="4" fill="rgba(239,68,68,0.08)" stroke="#ef4444" stroke-dasharray="5 4" />
+          <text x="275" y="104" class="kg-svg-warn">${isZh ? "⚠ 期间无任何其他 Wave 干活 → 240 cyc 全计为 Nonhidden！" : "⚠ No sibling wave active -> all 240 cyc count as Nonhidden!"}</text>
+
+          <text x="136" y="138" class="kg-svg-foot">${isZh ? "结果：Total = 240 cyc | Hidden = 0 cyc (0%) | Nonhidden = 240 cyc（纯浪费，总时长 360 cyc）" : "Result: Total = 240 cyc | Hidden = 0 (0%) | Nonhidden = 240 cyc (total span 360 cyc)"}</text>
+        </svg>
+      `,
+      afterSvg: `
+        <svg class="kg-svg" viewBox="0 0 860 164" role="img">
+          ${buildSvgDefs("c1a")}
+          <rect x="0" y="0" width="860" height="164" rx="8" fill="var(--tl-bg)" />
+          <rect x="0" y="0" width="860" height="24" rx="8" fill="var(--tl-ruler-bg)" />
+          <rect x="0" y="24" width="126" height="140" fill="var(--tl-label-bg)" />
+          <line x1="126" y1="0" x2="126" y2="164" stroke="var(--tl-divider)" />
+          <line x1="0" y1="24" x2="860" y2="24" stroke="var(--tl-divider)" />
+          ${[0, 100, 200, 300, 400]
+            .map((cyc) => {
+              const x = 136 + (cyc / 400) * 690;
+              return `<line x1="${x}" y1="24" x2="${x}" y2="164" stroke="var(--tl-grid)" /><text x="${x + 4}" y="16" class="kg-svg-ruler">${cyc} cyc</text>`;
+            })
+            .join("")}
+          <text x="10" y="16" class="kg-svg-ruler">SIMD 0</text>
+          <text x="10" y="54" class="kg-svg-lbl">Slot 0 (Wave 0)</text>
+          <text x="10" y="102" class="kg-svg-lbl">Slot 1 (Wave 1)</text>
+
+          <!-- Wave 0 -->
+          <rect x="136" y="34" width="69" height="24" rx="3" fill="#f59e0b" />
+          <text x="142" y="50" class="kg-svg-dark">buffer_load</text>
+          <rect x="205" y="34" width="414" height="24" rx="3" fill="url(#stall-hatch-c1a)" stroke="rgba(239,68,68,0.65)" />
+          <text x="305" y="50" class="kg-svg-light">s_waitcnt (Total 240 cyc)</text>
+          <rect x="619" y="34" width="138" height="24" rx="3" fill="#10b981" />
+          <text x="646" y="50" class="kg-svg-dark">v_wmma (80 cyc)</text>
+
+          <!-- Hidden overlap highlight band [60..250] => 190 cyc covered by Wave 1 -->
+          <rect x="240" y="28" width="328" height="94" rx="4" fill="rgba(56,189,248,0.13)" stroke="#38bdf8" stroke-dasharray="4 3" />
+          <text x="278" y="75" class="kg-svg-accent">${isZh ? "✓ 190 cyc 被 Wave 1 忙碌算力掩盖 = Hidden" : "✓ 190 cyc masked by busy Wave 1 = Hidden"}</text>
+
+          <!-- Wave 1 working hard during [60..250] -->
+          <rect x="240" y="84" width="190" height="24" rx="3" fill="#10b981" />
+          <text x="280" y="100" class="kg-svg-dark">v_wmma_f32 (110 cyc)</text>
+          <rect x="430" y="84" width="138" height="24" rx="3" fill="#22c55e" />
+          <text x="462" y="100" class="kg-svg-dark">v_fma (80 cyc)</text>
+          <rect x="568" y="84" width="51" height="24" rx="3" fill="#fb923c" />
+          <text x="574" y="100" class="kg-svg-dark">ds_ld</text>
+
+          <!-- Remaining exposed nonhidden callouts -->
+          <rect x="205" y="124" width="35" height="12" rx="2" fill="rgba(239,68,68,0.35)" stroke="#ef4444" />
+          <rect x="568" y="124" width="51" height="12" rx="2" fill="rgba(239,68,68,0.35)" stroke="#ef4444" />
+          <text x="136" y="153" class="kg-svg-foot">${isZh ? "结果：虽然 Wave 0 Total 仍是 240 cyc，但 Hidden = 190 cyc (79%)，真正暴露的 Nonhidden 只有红框这 50 cyc！" : "Result: Wave 0 Total is still 240 cyc, but Hidden = 190 cyc (79%) and only 50 cyc remain exposed Nonhidden!"}</text>
+        </svg>
+      `,
+    },
+    {
+      id: "waitcnt-prefetch",
+      badge: isZh ? "对照本机 Triton RMSNorm" : "Matches Local Triton RMSNorm",
+      title: isZh
+        ? "图解 2：Compute Unit + SVG Waitcnt 弧线 — 如何把「同步死等 vmcnt(0)」改成「预取重叠 vmcnt(1)」？"
+        : "Case 2: Compute Unit + SVG Waitcnt Arcs — Turning Synchronous vmcnt(0) into Software-Pipelined vmcnt(1)",
+      summary: isZh
+        ? "在你打开本机预置的「Triton RMSNorm BF16」时，会看到 Stall 高达 59.7%，最热指令就是 s_waitcnt。左侧的琥珀色弧线正是把 s_waitcnt 连回到它正在等待的那条 buffer_load / global_load。"
+        : "In our pre-captured 'Triton RMSNorm BF16', Stall hits 59.7% with s_waitcnt at #1. The amber gutter arcs directly connect s_waitcnt back to the exact buffer_load / global_load it is waiting on.",
+      takeaway: isZh
+        ? "优化口诀：看到「load → 立刻 waitcnt(0) → compute」这种串行锯齿，就在 Triton 里加大 num_stages（双缓冲）：循环内先预取下一块 Tile[k+1]，再只等上一块 Tile[k]（vmcnt(1)），立刻边加载边算！"
+        : "Rule of thumb: Whenever you see serial 'load -> waitcnt(0) -> compute', increase Triton num_stages (double buffering) so Tile[k+1] loads while Tile[k] computes via vmcnt(1).",
+      search: "waitcnt vmcnt lgkmcnt stall prefetch num_stages double buffer arc 弧线 预取 双缓冲 rmsnorm",
+      beforeTitle: isZh
+        ? "问题态（Before）：load Tile[0] → s_waitcnt vmcnt(0) 死等 → compute → load Tile[1]（串行无重叠）"
+        : "Before (Serial): load Tile[0] -> s_waitcnt vmcnt(0) stall -> compute -> load Tile[1]",
+      afterTitle: isZh
+        ? "健康态（After）：预取 load Tile[1] 后执行 vmcnt(1)（只等 Tile[0]）→ 计算与下一轮访存完美重叠！"
+        : "After (Pipelined): Issue load Tile[1] then wait vmcnt(1) (only Tile[0]) -> Compute overlaps Tile[1] load!",
+      beforeSvg: `
+        <svg class="kg-svg" viewBox="0 0 860 156" role="img">
+          ${buildSvgDefs("c2b")}
+          <rect x="0" y="0" width="860" height="156" rx="8" fill="var(--tl-bg)" />
+          <!-- Mini ISA + Waitcnt Arc Panel on Left -->
+          <rect x="0" y="0" width="290" height="156" rx="8" fill="var(--tl-label-bg)" />
+          <line x1="290" y1="0" x2="290" y2="156" stroke="var(--tl-divider)" />
+          <text x="14" y="20" class="kg-svg-ruler">${isZh ? "左侧 ISA 表 + SVG 依赖弧线" : "ISA Pane + Waitcnt Arc"}</text>
+          <text x="44" y="50" class="kg-svg-code" fill="#38bdf8">#2 buffer_load_b128 (Tile 0)</text>
+          <text x="44" y="82" class="kg-svg-code" fill="#f59e0b">#3 s_waitcnt vmcnt(0)  ← 1 mem</text>
+          <text x="44" y="114" class="kg-svg-code" fill="#4ade80">#4 v_fma_f32 (算 Tile 0)</text>
+          <!-- Curved SVG waitcnt arc -->
+          <path d="M 38 46 C 12 46, 12 78, 38 78" fill="none" stroke="#f59e0b" stroke-width="2" marker-end="url(#arrow-amber-c2b)" />
+          <circle cx="38" cy="46" r="3" fill="#38bdf8" />
+
+          <!-- Right Timeline -->
+          <rect x="290" y="0" width="570" height="24" fill="var(--tl-ruler-bg)" />
+          <text x="304" y="16" class="kg-svg-ruler">0 cyc</text>
+          <text x="480" y="16" class="kg-svg-ruler">200 cyc</text>
+          <text x="660" y="16" class="kg-svg-ruler">400 cyc</text>
+          <text x="805" y="16" class="kg-svg-ruler">560 cyc</text>
+
+          <rect x="304" y="42" width="38" height="26" rx="3" fill="#f59e0b" />
+          <text x="308" y="59" class="kg-svg-dark">Ld0</text>
+          <rect x="342" y="42" width="185" height="26" rx="3" fill="url(#stall-hatch-c2b)" stroke="#ef4444" />
+          <text x="372" y="59" class="kg-svg-light">vmcnt(0) 死等 200 cyc</text>
+          <rect x="527" y="42" width="90" height="26" rx="3" fill="#22c55e" />
+          <text x="546" y="59" class="kg-svg-dark">算 Tile 0</text>
+          <rect x="617" y="42" width="38" height="26" rx="3" fill="#f59e0b" />
+          <text x="621" y="59" class="kg-svg-dark">Ld1</text>
+          <rect x="655" y="42" width="175" height="26" rx="3" fill="url(#stall-hatch-c2b)" stroke="#ef4444" />
+          <text x="690" y="59" class="kg-svg-light">再次死等 200 cyc</text>
+
+          <!-- Wave State Bar -->
+          <rect x="304" y="74" width="38" height="7" fill="#22c55e" />
+          <rect x="342" y="74" width="185" height="7" fill="#ef4444" />
+          <rect x="527" y="74" width="90" height="7" fill="#22c55e" />
+          <rect x="617" y="74" width="38" height="7" fill="#22c55e" />
+          <rect x="655" y="74" width="175" height="7" fill="#ef4444" />
+          <text x="304" y="102" class="kg-svg-warn">${isZh ? "↑ 底部 Wave State 出现大片刺眼红条（STALL），两轮循环耗掉 ~560 cyc" : "↑ Wide red STALL segments in Wave State bar; 2 iterations cost ~560 cyc"}</text>
+          <text x="304" y="136" class="kg-svg-foot">${isZh ? "点击表格里 s_waitcnt 右侧的「← N mem」，立刻顺着弧线定位到源头 Load 及其源码行！" : "Click the '← N mem' pill on s_waitcnt to jump straight to the culprit load and its Python/HIP source line!"}</text>
+        </svg>
+      `,
+      afterSvg: `
+        <svg class="kg-svg" viewBox="0 0 860 132" role="img">
+          ${buildSvgDefs("c2a")}
+          <rect x="0" y="0" width="860" height="132" rx="8" fill="var(--tl-bg)" />
+          <rect x="0" y="0" width="290" height="132" rx="8" fill="var(--tl-label-bg)" />
+          <line x1="290" y1="0" x2="290" y2="132" stroke="var(--tl-divider)" />
+          <text x="14" y="20" class="kg-svg-ruler">${isZh ? "开启双缓冲 (num_stages=2)" : "Double-Buffered (num_stages=2)"}</text>
+          <text x="14" y="46" class="kg-svg-code" fill="#38bdf8">#2 buffer_load (预取 Tile 1)</text>
+          <text x="14" y="72" class="kg-svg-code" fill="#f59e0b">#3 s_waitcnt vmcnt(1) ← 只等 Tile 0</text>
+          <text x="14" y="98" class="kg-svg-code" fill="#4ade80">#4 v_fma_f32 (边算 Tile 0 边拉 Tile 1)</text>
+
+          <rect x="290" y="0" width="570" height="24" fill="var(--tl-ruler-bg)" />
+          <text x="304" y="16" class="kg-svg-ruler">0 cyc</text>
+          <text x="480" y="16" class="kg-svg-ruler">200 cyc</text>
+          <text x="660" y="16" class="kg-svg-ruler">400 cyc</text>
+
+          <rect x="304" y="38" width="36" height="26" rx="3" fill="#f59e0b" />
+          <text x="308" y="55" class="kg-svg-dark">Ld0</text>
+          <rect x="340" y="38" width="36" height="26" rx="3" fill="#f59e0b" />
+          <text x="344" y="55" class="kg-svg-dark">Ld1</text>
+          <rect x="376" y="38" width="42" height="26" rx="3" fill="url(#stall-hatch-c2a)" stroke="#ef4444" />
+          <rect x="418" y="38" width="110" height="26" rx="3" fill="#22c55e" />
+          <text x="440" y="55" class="kg-svg-dark">算 Tile 0</text>
+          <rect x="528" y="38" width="36" height="26" rx="3" fill="#f59e0b" />
+          <text x="532" y="55" class="kg-svg-dark">Ld2</text>
+          <rect x="564" y="38" width="110" height="26" rx="3" fill="#22c55e" />
+          <text x="588" y="55" class="kg-svg-dark">算 Tile 1</text>
+
+          <rect x="304" y="70" width="72" height="7" fill="#22c55e" />
+          <rect x="376" y="70" width="42" height="7" fill="#ef4444" />
+          <rect x="418" y="70" width="256" height="7" fill="#22c55e" />
+          <text x="304" y="108" class="kg-svg-ok">${isZh ? "✓ 同样完成 2 轮，周期从 560 cyc 压到 ~370 cyc（提速 1.5x），Wave State 几乎全绿！" : "✓ Same 2 tiles finish in ~370 cyc instead of 560 cyc (1.5x faster), Wave State mostly green!"}</text>
+        </svg>
+      `,
+    },
+    {
+      id: "pipe-bubbles",
+      badge: isZh ? "对照本机 BF16 GEMM (WMMA)" : "Matches Local BF16 GEMM (WMMA)",
+      title: isZh
+        ? "图解 3：Pipe Utilization（管线气泡）— 看懂为什么 GEMM 慢在 LDS 而不是 WMMA 算得慢"
+        : "Case 3: Pipe Utilization Bubbles — Spotting When LDS Starves the WMMA Matrix Engine",
+      summary: isZh
+        ? "点进本机预置的「BF16 GEMM (WMMA)」切换到「Pipe Utilization (管线气泡)」视图：你会看到 LDS 耗时占了 55.4%，而真正的矩阵计算 v_wmma 只占 4.2%！这就是最典型的「计算单元等数据」气泡。"
+        : "Switch our pre-captured 'BF16 GEMM (WMMA)' to 'Pipe Utilization': LDS takes 55.4% while MATRIX (v_wmma) is only 4.2%, showing classic bubbles where the matrix unit waits on shared memory.",
+      takeaway: isZh
+        ? "看图秘诀：在 Pipe Utilization 里，横向扫一眼最上面两条核心算力轨（MATRIX / VALU）。只要它们中间出现大片空白空洞，立刻往下看同一垂直时刻哪条轨道被塞满（通常是 LDS 或 VMEM），那就是卡住供水的瓶颈管线！"
+        : "Reading tip: Scan the top compute lanes (MATRIX / VALU). Whenever a wide blank gap appears, look vertically down to see which memory lane (LDS or VMEM) is saturated during that gap.",
+      search: "pipe utilization bubble matrix wmma mfma lds ds_load ds_store bank conflict gemm 管线 气泡 矩阵",
+      beforeTitle: isZh
+        ? "问题态（Before）：MATRIX 轨道断断续续出现大片气泡，下方 LDS 拥堵拖慢供数"
+        : "Before (Starved): Wide Empty Bubbles in MATRIX Lane While LDS Lane Is Congested",
+      afterTitle: isZh
+        ? "健康态（After）：LDS 双缓冲与 Swizzle 消除 Bank 冲突 → MATRIX 轨道几乎连成密实深绿条"
+        : "After (Balanced): LDS Double-Buffering + Swizzle -> Dense Continuous MATRIX Execution",
+      beforeSvg: `
+        <svg class="kg-svg" viewBox="0 0 860 150" role="img">
+          <rect x="0" y="0" width="860" height="150" rx="8" fill="var(--tl-bg)" />
+          <rect x="0" y="0" width="860" height="22" rx="8" fill="var(--tl-ruler-bg)" />
+          <rect x="0" y="22" width="120" height="128" fill="var(--tl-label-bg)" />
+          <line x1="120" y1="0" x2="120" y2="150" stroke="var(--tl-divider)" />
+          <text x="10" y="15" class="kg-svg-ruler">HW Pipes</text>
+          <text x="10" y="48" class="kg-svg-lbl" fill="#10b981">MATRIX (WMMA)</text>
+          <text x="10" y="84" class="kg-svg-lbl" fill="#fb923c">LDS (ds_*)</text>
+          <text x="10" y="118" class="kg-svg-lbl" fill="#f59e0b">VMEM (load)</text>
+
+          <!-- MATRIX lane with huge bubbles -->
+          <rect x="136" y="34" width="60" height="20" rx="3" fill="#10b981" />
+          <rect x="196" y="32" width="190" height="24" rx="4" fill="rgba(239,68,68,0.1)" stroke="#ef4444" stroke-dasharray="5 4" />
+          <text x="234" y="48" class="kg-svg-warn">${isZh ? "管线气泡 (WMMA 空等)" : "Bubble (WMMA idle)"}</text>
+          <rect x="386" y="34" width="60" height="20" rx="3" fill="#10b981" />
+          <rect x="446" y="32" width="190" height="24" rx="4" fill="rgba(239,68,68,0.1)" stroke="#ef4444" stroke-dasharray="5 4" />
+          <text x="484" y="48" class="kg-svg-warn">${isZh ? "管线气泡 (WMMA 空等)" : "Bubble (WMMA idle)"}</text>
+          <rect x="636" y="34" width="60" height="20" rx="3" fill="#10b981" />
+
+          <!-- LDS saturated during the bubbles! -->
+          <rect x="198" y="70" width="184" height="20" rx="3" fill="#fb923c" />
+          <text x="225" y="84" class="kg-svg-dark">ds_load / ds_store 拥堵</text>
+          <rect x="448" y="70" width="184" height="20" rx="3" fill="#fb923c" />
+          <text x="475" y="84" class="kg-svg-dark">ds_load / ds_store 拥堵</text>
+
+          <!-- VMEM -->
+          <rect x="136" y="104" width="52" height="18" rx="3" fill="#f59e0b" />
+          <rect x="390" y="104" width="52" height="18" rx="3" fill="#f59e0b" />
+          <text x="136" y="141" class="kg-svg-foot">${isZh ? "诊断：MATRIX 轨道出现周期性大洞，正下方恰是密集 LDS 橙块 → 应优化 LDS Swizzle / 增大 K-tile 复用比" : "Diagnosis: Periodic gaps in MATRIX align vertically with dense LDS blocks -> optimize LDS swizzle / K-tile reuse"}</text>
+        </svg>
+      `,
+      afterSvg: `
+        <svg class="kg-svg" viewBox="0 0 860 142" role="img">
+          <rect x="0" y="0" width="860" height="142" rx="8" fill="var(--tl-bg)" />
+          <rect x="0" y="0" width="860" height="22" rx="8" fill="var(--tl-ruler-bg)" />
+          <rect x="0" y="22" width="120" height="120" fill="var(--tl-label-bg)" />
+          <line x1="120" y1="0" x2="120" y2="142" stroke="var(--tl-divider)" />
+          <text x="10" y="15" class="kg-svg-ruler">HW Pipes</text>
+          <text x="10" y="48" class="kg-svg-lbl" fill="#10b981">MATRIX (WMMA)</text>
+          <text x="10" y="84" class="kg-svg-lbl" fill="#fb923c">LDS (ds_*)</text>
+          <text x="10" y="116" class="kg-svg-lbl" fill="#f59e0b">VMEM (load)</text>
+
+          <!-- Continuous MATRIX -->
+          ${[0, 1, 2, 3, 4, 5, 6]
+            .map((i) => `<rect x="${136 + i * 74}" y="34" width="70" height="20" rx="3" fill="#10b981" />`)
+            .join("")}
+          <text x="315" y="48" class="kg-svg-dark">v_wmma 连续满载发射（几乎无气泡！）</text>
+
+          <!-- Overlapped LDS & VMEM underneath -->
+          ${[0, 1, 2, 3, 4, 5]
+            .map((i) => `<rect x="${155 + i * 86}" y="70" width="56" height="18" rx="3" fill="#fb923c" />`)
+            .join("")}
+          <rect x="136" y="102" width="90" height="16" rx="3" fill="#f59e0b" />
+          <rect x="350" y="102" width="90" height="16" rx="3" fill="#f59e0b" />
+          <text x="136" y="133" class="kg-svg-ok">${isZh ? "✓ LDS 与 VMEM 和上方的 MATRIX 完全上下重叠执行，矩阵算力管线接近屋顶线！" : "✓ LDS and VMEM overlap completely beneath continuous MATRIX execution!"}</text>
+        </svg>
+      `,
+    },
+    {
+      id: "global-tail",
+      badge: isZh ? "全卡 40 CU 负载均衡" : "Chip-Wide 40-CU Load Balance",
+      title: isZh
+        ? "图解 4：Global View 尾波效应（Tail Effect）— 为什么 Grid=46 个 Block 反而比 40 个慢一倍？"
+        : "Case 4: Global View Tail Effect — Why 46 Blocks on a 40-CU GPU Runs Nearly 2x Slower",
+      summary: isZh
+        ? "你的 Radeon 8060S (gfx1151) 一共有 40 个 CU。如果一个算子只切出 46 个 Workgroup，第一波 40 个 CU 全满跑完，剩下 6 个 Workgroup 被迫开第二波，导致 34 个 CU 彻底白等半程！"
+        : "Your Radeon 8060S (gfx1151) has 40 CUs. Launching 46 workgroups runs 40 in Wave 1 and just 6 in Wave 2—leaving 34 CUs completely idle for the entire second half!",
+      takeaway: isZh
+        ? "看图秘诀：在时间轴切到「Global View (全局跨 SE/CU)」，直接看顶栏的 Tail % 徽标：Tail < 10% 说明全卡负载均衡极佳；一旦 Tail > 20%，就调小分块增加总 Block 数，或启用 Split-K / Persistent Kernel。"
+        : "Reading tip: Open 'Global View' and watch the Tail % badge: <10% is well balanced; >20% calls for smaller tiles, Split-K, or a persistent kernel.",
+      search: "global view tail effect wave quantization cu se occupancy split-k 尾波效应 负载均衡",
+      beforeTitle: isZh
+        ? "问题态（Before）：46 Blocks 跑在 40 CU 上 → 第 2 波仅 6 个 CU 干活，34 个 CU 白等（Tail = 50%）"
+        : "Before (Tail Effect): 46 Blocks on 40 CUs -> Wave 2 Uses Only 6 CUs, 34 Sit Idle (Tail = 50%)",
+      afterTitle: isZh
+        ? "健康态（After）：调小分块 / Split-K 切为 80 Blocks → 两波全满齐头并进（Tail = 1.2%）"
+        : "After (Balanced): Smaller Tiles / Split-K -> 80 Blocks Fill All 40 CUs Evenly (Tail = 1.2%)",
+      beforeSvg: `
+        <svg class="kg-svg" viewBox="0 0 860 156" role="img">
+          <rect x="0" y="0" width="860" height="156" rx="8" fill="var(--tl-bg)" />
+          <rect x="0" y="0" width="860" height="22" rx="8" fill="var(--tl-ruler-bg)" />
+          <rect x="0" y="22" width="110" height="134" fill="var(--tl-label-bg)" />
+          <line x1="110" y1="0" x2="110" y2="156" stroke="var(--tl-divider)" />
+          <text x="10" y="15" class="kg-svg-ruler">40 CUs</text>
+          <text x="130" y="15" class="kg-svg-ruler">Wave 1 (40 Blocks 满载)</text>
+          <text x="480" y="15" class="kg-svg-ruler">Wave 2 (仅剩 6 Blocks 拖尾！)</text>
+
+          ${[0, 1, 2, 3, 4, 5]
+            .map((i) => {
+              const y = 30 + i * 16;
+              const lbl = i === 0 ? "SE0 · CU0" : i === 1 ? "SE0 · CU5" : i === 2 ? "SE0 · CU6" : i === 3 ? "SE0 · CU19" : i === 4 ? "SE1 · CU20" : "SE1 · CU39";
+              const hasWave2 = i < 2;
+              return `
+                <text x="10" y="${y + 10}" class="kg-svg-lbl">${lbl}</text>
+                <rect x="126" y="${y}" width="330" height="12" rx="2" fill="#38bdf8" />
+                ${hasWave2 ? `<rect x="462" y="${y}" width="330" height="12" rx="2" fill="#34d399" />` : ""}
+              `;
+            })
+            .join("")}
+
+          <rect x="462" y="62" width="330" height="62" rx="5" fill="rgba(239,68,68,0.1)" stroke="#ef4444" stroke-dasharray="5 4" />
+          <text x="512" y="96" class="kg-svg-warn">${isZh ? "⚠ 34 个 CU 彻底闲置 (Tail = 50%)" : "⚠ 34 CUs Completely Idle (Tail = 50%)"}</text>
+          <text x="126" y="145" class="kg-svg-foot">${isZh ? "虽然只多出 6 个 Block，整体耗时却暴涨 2 倍——这就是典型的 Wave Quantization 尾波效应！" : "Just 6 extra blocks double the total dispatch time — classic Wave Quantization tail effect!"}</text>
+        </svg>
+      `,
+      afterSvg: `
+        <svg class="kg-svg" viewBox="0 0 860 132" role="img">
+          <rect x="0" y="0" width="860" height="132" rx="8" fill="var(--tl-bg)" />
+          <rect x="0" y="0" width="860" height="22" rx="8" fill="var(--tl-ruler-bg)" />
+          <rect x="0" y="22" width="110" height="110" fill="var(--tl-label-bg)" />
+          <line x1="110" y1="0" x2="110" y2="132" stroke="var(--tl-divider)" />
+          <text x="10" y="15" class="kg-svg-ruler">40 CUs</text>
+          <text x="130" y="15" class="kg-svg-ruler">Split-K / 细粒度切分：80 Blocks 均摊到 40 CU</text>
+          ${[0, 1, 2, 3, 4]
+            .map((i) => {
+              const y = 30 + i * 16;
+              const lbl = i === 0 ? "SE0 · CU0" : i === 1 ? "SE0 · CU10" : i === 2 ? "SE0 · CU19" : i === 3 ? "SE1 · CU20" : "SE1 · CU39";
+              return `
+                <text x="10" y="${y + 10}" class="kg-svg-lbl">${lbl}</text>
+                <rect x="126" y="${y}" width="195" height="12" rx="2" fill="#38bdf8" />
+                <rect x="325" y="${y}" width="192" height="12" rx="2" fill="#34d399" />
+              `;
+            })
+            .join("")}
+          <line x1="522" y1="26" x2="522" y2="112" stroke="#22c55e" stroke-width="2" stroke-dasharray="4 3" />
+          <text x="536" y="72" class="kg-svg-ok">${isZh ? "✓ 全卡齐头并进同时收工 (Tail ≈ 1.2%)" : "✓ All 40 CUs finish together (Tail ≈ 1.2%)"}</text>
+          <text x="536" y="92" class="kg-svg-foot">${isZh ? "节省近 40% 墙上耗时！" : "~40% wall-time saved!"}</text>
+        </svg>
+      `,
+    },
+  ];
+}
+
+function renderVisualSection(isZh) {
+  const cases = buildVisualCaseStudies(isZh);
+  const title = isZh
+    ? "二、4 组真实管线时间轴图解实战（先看图再看术语，一秒看懂！）"
+    : "2. 4 Visual Annotated Pipeline Case Studies (See Before vs After!)";
+  const sub = isZh
+    ? "每一组都对照你在「微架构剖析」里真实看到的画面，支持切换「上下对照 / 问题态 / 健康态」，并可一键跳转打开本机真实采集数据对照验证："
+    : "Each diagram mirrors the exact tracks rendered in Kernel Studio. Toggle Before/After or jump straight into your real gfx1151 captures:";
+
+  return `
+    <section class="guide-section">
+      <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap;">
+        <h2 class="guide-h2">${escapeHtml(title)}</h2>
+        <button class="btn btn-primary btn-xs" id="kl-guide-open-lab">${isZh ? "打开本机真实案例实操 →" : "Open Real gfx1151 Captures →"}</button>
+      </div>
+      <p class="term-desc" style="margin:-4px 0 2px;">${escapeHtml(sub)}</p>
+      <div class="kg-cases-stack">
+        ${cases
+          .map(
+            (cs) => `
+          <div class="card kg-case-card" data-case-id="${cs.id}" data-search="${escapeHtml(`${cs.title} ${cs.summary} ${cs.takeaway} ${cs.search}`.toLowerCase())}">
+            <div class="card-header">
+              <div class="row-gap" style="flex-wrap:wrap;">
+                <span class="badge badge-green">${escapeHtml(cs.badge)}</span>
+                <h3 style="margin:0;">${escapeHtml(cs.title)}</h3>
+              </div>
+              <div class="kl-lat-toggle">
+                <button type="button" class="btn btn-xs btn-primary" data-vg-mode="both">${isZh ? "上下对照" : "Compare"}</button>
+                <button type="button" class="btn btn-xs btn-secondary" data-vg-mode="before">${isZh ? "问题态" : "Before"}</button>
+                <button type="button" class="btn btn-xs btn-secondary" data-vg-mode="after">${isZh ? "优化后" : "After"}</button>
+              </div>
+            </div>
+            <p class="term-desc" style="margin:0;">${escapeHtml(cs.summary)}</p>
+            <div class="kg-svg-pair" data-vg-stage="both">
+              <div class="kg-svg-block" data-vg-panel="before">
+                <div class="kg-panel-cap kg-cap-bad">${escapeHtml(cs.beforeTitle)}</div>
+                ${cs.beforeSvg}
+              </div>
+              <div class="kg-svg-block" data-vg-panel="after">
+                <div class="kg-panel-cap kg-cap-good">${escapeHtml(cs.afterTitle)}</div>
+                ${cs.afterSvg}
+              </div>
+            </div>
+            <div class="kg-takeaway">${escapeHtml(cs.takeaway)}</div>
+          </div>
+        `
+          )
+          .join("")}
+      </div>
+    </section>
+  `;
+}
+
+export async function mountKernelGuideView(container, ctx = {}) {
   const lang = getLang();
+  const isZh = lang === "zh";
   const c = CONTENT[lang] || CONTENT.zh;
 
   container.innerHTML = `
@@ -608,6 +1030,8 @@ export async function mountKernelGuideView(container) {
           .join("")}
       </div>
     </section>
+
+    ${renderVisualSection(isZh)}
 
     <section class="guide-section">
       <h2 class="guide-h2">${escapeHtml(c.sec_views)}</h2>
@@ -706,6 +1130,28 @@ export async function mountKernelGuideView(container) {
       } catch {
         /* ignore */
       }
+    });
+  });
+
+  container.querySelector("#kl-guide-open-lab")?.addEventListener("click", () => {
+    if (ctx.navigate) ctx.navigate("kernel_lab", { klPage: "inspect" });
+  });
+
+  container.querySelectorAll(".kg-case-card").forEach((card) => {
+    const btns = card.querySelectorAll("[data-vg-mode]");
+    const beforePanel = card.querySelector('[data-vg-panel="before"]');
+    const afterPanel = card.querySelector('[data-vg-panel="after"]');
+    btns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.vgMode;
+        btns.forEach((b) => {
+          const on = b.dataset.vgMode === mode;
+          b.classList.toggle("btn-primary", on);
+          b.classList.toggle("btn-secondary", !on);
+        });
+        if (beforePanel) beforePanel.style.display = mode === "after" ? "none" : "flex";
+        if (afterPanel) afterPanel.style.display = mode === "before" ? "none" : "flex";
+      });
     });
   });
 
