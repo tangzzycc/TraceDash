@@ -278,3 +278,22 @@ def test_kernel_lab_api_import_inspect_and_safe_delete(tmp_path: Path) -> None:
         assert del_r.status_code == 200
         assert (disp / "filenames.json").is_file()
         assert client.get(f"/api/kernel-lab/captures/{cap_id}").status_code == 404
+
+
+def test_web_js_es_module_imports_resolve() -> None:
+    import re
+
+    web = Path(__file__).resolve().parent.parent / "src" / "tracedash" / "web" / "js"
+    for f in sorted(web.rglob("*.js")):
+        txt = f.read_text(encoding="utf-8")
+        for m in re.finditer(r'import\s+\{([^}]+)\}\s+from\s+"([^"]+)"', txt):
+            names = [n.strip().split(" as ")[0].strip() for n in m.group(1).split(",") if n.strip()]
+            target = (f.parent / m.group(2)).resolve()
+            assert target.is_file(), f"{f.name}: missing imported file {m.group(2)}"
+            t_txt = target.read_text(encoding="utf-8")
+            for n in names:
+                assert re.search(
+                    rf"\bexport\s+(async\s+)?(function|const|let|class)\s+{re.escape(n)}\b",
+                    t_txt,
+                ), f"{f.name}: missing export {n} in {m.group(2)}"
+

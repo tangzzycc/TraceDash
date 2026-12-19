@@ -19,7 +19,7 @@ export function insertDataGaps(points, maxGapMs = 15_000) {
   return out;
 }
 
-function getThemeColors() {
+export function getThemeColors() {
   const cs = getComputedStyle(document.documentElement);
   const v = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
   return {

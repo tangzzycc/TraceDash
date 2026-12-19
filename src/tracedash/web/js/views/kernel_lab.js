@@ -8,7 +8,7 @@
  */
 
 import { apiJson } from "../api.js";
-import { chartColors, disposeChartsIn, escapeHtml, getChart } from "../charts.js";
+import { disposeChartsIn, escapeHtml, getThemeColors, initChart } from "../charts.js";
 import { getLang, t } from "../i18n.js";
 import { KernelWaveCanvas } from "../kernel_wave_canvas.js";
 
@@ -1497,8 +1497,9 @@ export async function mountKernelLab(container, ctx) {
       chEl.innerHTML = `<div class="empty-state">${escapeHtml(t("kl_no_data"))}</div>`;
       return;
     }
-    const c = chartColors();
-    const chart = getChart(chEl);
+    const c = getThemeColors();
+    const chart = initChart(chEl);
+    if (!chart) return;
     chart.setOption({
       backgroundColor: "transparent",
       tooltip: {
@@ -1568,13 +1569,13 @@ export async function mountKernelLab(container, ctx) {
       </div>
     `;
 
-    const c = chartColors();
+    const c = getThemeColors();
     // Occupancy chart
     const occEl = body.querySelector("#kl-occ-chart");
     const seSeries = Object.entries(ov.occupancy?.by_se || {});
     if (seSeries.length) {
       const palette = ["#38bdf8", "#34d399", "#fbbf24", "#a78bfa", "#fb7185", "#22d3ee"];
-      getChart(occEl).setOption({
+      initChart(occEl)?.setOption({
         backgroundColor: "transparent",
         tooltip: {
           trigger: "axis",
@@ -1619,7 +1620,7 @@ export async function mountKernelLab(container, ctx) {
     const wsColors = { EXEC: "#22c55e", WAIT: "#eab308", STALL: "#ef4444", IDLE: "#64748b" };
     const wsSeries = ["EXEC", "WAIT", "STALL", "IDLE"].filter((k) => (wsMap[k] || []).length >= 2);
     if (wsSeries.length) {
-      getChart(wsEl).setOption({
+      initChart(wsEl)?.setOption({
         backgroundColor: "transparent",
         tooltip: {
           trigger: "axis",
