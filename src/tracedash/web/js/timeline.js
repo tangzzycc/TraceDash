@@ -702,9 +702,10 @@ export class TraceTimelineViewer {
     this.inspectorEl.innerHTML = `
       <div class="tl-insp-header">
         <span class="tl-swatch" style="background:${col};"></span>
-        <strong class="mono">${esc(name)}</strong>
+        <strong class="mono" style="word-break:break-all;">${esc(name)}</strong>
         <span class="badge">${esc(cat)}</span>
         <span class="muted">${esc(track.label)}</span>
+        <button type="button" class="btn btn-secondary btn-xs tl-copy-name">${esc(t("btn_copy_name"))}</button>
       </div>
       <div class="tl-insp-grid">
         <div><span class="muted">${esc(t("tl_dur"))}</span><strong class="mono">${fmtTimeUs(durUs)}</strong></div>
@@ -713,6 +714,16 @@ export class TraceTimelineViewer {
         ${detail ? `<div><span class="muted">${esc(t("tl_details"))}</span><strong class="mono">${esc(detail)}</strong></div>` : ""}
       </div>
     `;
+    const cpBtn = this.inspectorEl.querySelector(".tl-copy-name");
+    cpBtn?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(name);
+        cpBtn.textContent = t("btn_copied");
+        setTimeout(() => (cpBtn.textContent = t("btn_copy_name")), 1200);
+      } catch {
+        /* ignore */
+      }
+    });
   }
 
   render() {

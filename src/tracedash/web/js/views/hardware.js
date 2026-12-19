@@ -22,27 +22,35 @@ export async function mountHardwareView(root, ctx) {
       </div>
     </div>
     <div id="gpu-kpis" class="kpi-grid-4"></div>
-    <div class="grid-2">
+    <div class="charts-grid-overview">
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">${escapeHtml(t("hw_chart_util_pwr"))}</h3>
-          <span class="card-hint">${escapeHtml(t("hw_chart_util_pwr_hint"))}</span>
+          <h3 class="card-title">${escapeHtml(t("hw_chart_compute_clk"))}</h3>
+          <span class="card-hint">${escapeHtml(t("hw_chart_compute_clk_hint"))}</span>
         </div>
-        <div id="hw-chart-util-pwr" class="chart-box-tall"></div>
+        <div id="hw-chart-compute-clk" class="chart-box-tall"></div>
       </div>
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">${escapeHtml(t("hw_chart_mem_temp"))}</h3>
-          <span class="card-hint">${escapeHtml(t("hw_chart_mem_temp_hint"))}</span>
+          <h3 class="card-title">${escapeHtml(t("hw_chart_mem_pool"))}</h3>
+          <span class="card-hint">${escapeHtml(t("hw_chart_mem_pool_hint"))}</span>
         </div>
-        <div id="hw-chart-mem-temp" class="chart-box-tall"></div>
+        <div id="hw-chart-mem-pool" class="chart-box-tall"></div>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">${escapeHtml(t("hw_chart_pwr_thermal"))}</h3>
+          <span class="card-hint">${escapeHtml(t("hw_chart_pwr_thermal_hint"))}</span>
+        </div>
+        <div id="hw-chart-pwr-thermal" class="chart-box-tall"></div>
       </div>
     </div>
     <div id="host-strip-card" class="card"></div>
   `;
 
-  const utilPwrChart = initChart(root.querySelector("#hw-chart-util-pwr"), "gpu-hw");
-  const memTempChart = initChart(root.querySelector("#hw-chart-mem-temp"), "gpu-hw");
+  const computeClkChart = initChart(root.querySelector("#hw-chart-compute-clk"), "gpu-hw");
+  const memPoolChart = initChart(root.querySelector("#hw-chart-mem-pool"), "gpu-hw");
+  const pwrThermalChart = initChart(root.querySelector("#hw-chart-pwr-thermal"), "gpu-hw");
 
   function renderCards(devices) {
     const gpus = (devices || []).filter((d) => d.kind === "gpu");
@@ -138,17 +146,38 @@ export async function mountHardwareView(root, ctx) {
     const bounds = { xMin, xMax };
 
     const gpus = history.filter((r) => r.kind === "gpu");
+    const hosts = history.filter((r) => r.kind === "host");
     const pwrLbl = gpus[0]?.extra?.power_label || "PPT";
+    const tempLbl = gpus[0]?.extra?.temp_label || "edge";
+
+    // Group 1: Compute Activity & Clocks (GPU Busy %, SCLK MHz, DPM step line)
+    const clkRight = [
+      {
+        name: "SCLK (MHz)",
+        color: "#38bdf8",
+        data: gpus.map((r) => [r.timestamp_ms, r.clock_mhz]),
+      },
+    ];
+    if (gpus.some((r) => r.extra?.sclk_dpm_mhz != null)) {
+      clkRight.push({
+        name: "DPM (MHz)",
+        color: "#fbbf24",
+        step: "end",
+        dashed: true,
+        data: gpus.map((r) => [r.timestamp_ms, r.extra?.sclk_dpm_mhz ?? null]),
+      });
+    }
     setDualAxisOption(
-      utilPwrChart,
+      computeClkChart,
       [{ name: "GPU Busy % (Driver)", color: "#34d399", area: true, data: gpus.map((r) => [r.timestamp_ms, r.util_compute_pct]) }],
-      [{ name: `${pwrLbl} (W)`, color: "#fbbf24", data: gpus.map((r) => [r.timestamp_ms, r.power_w]) }],
+      clkRight,
       "%",
-      "W",
+      " MHz",
       { leftMax: 100, ...bounds }
     );
 
-    const memLeft = [
+    // Group 2: Memory Pool (VRAM, GTT, Host MemAvailable)
+    const memSeries = [
       {
         name: "VRAM (GiB)",
         color: "#38bdf8",
@@ -157,18 +186,31 @@ export async function mountHardwareView(root, ctx) {
       },
     ];
     if (gpus.some((r) => r.gtt_total_bytes)) {
-      memLeft.push({
+      memSeries.push({
         name: "GTT (GiB)",
         color: "#a78bfa",
         data: gpus.map((r) => [r.timestamp_ms, +((r.gtt_used_bytes || 0) / 1024 ** 3).toFixed(2)]),
       });
     }
-    const tempLbl = gpus[0]?.extra?.temp_label || "edge";
+    if (hosts.some((r) => r.extra?.ram_available_bytes != null)) {
+      memSeries.push({
+        name: "Host MemAvailable (GiB)",
+        color: "#34d399",
+        dashed: true,
+        data: hosts.map((r) => [
+          r.timestamp_ms,
+          r.extra?.ram_available_bytes != null ? +(r.extra.ram_available_bytes / 1024 ** 3).toFixed(2) : null,
+        ]),
+      });
+    }
+    setDualAxisOption(memPoolChart, memSeries, [], " GiB", "", bounds);
+
+    // Group 3: Power & Thermals (PPT W, edge °C)
     setDualAxisOption(
-      memTempChart,
-      memLeft,
+      pwrThermalChart,
+      [{ name: `${pwrLbl} (W)`, color: "#fbbf24", area: true, data: gpus.map((r) => [r.timestamp_ms, r.power_w]) }],
       [{ name: `${tempLbl} (°C)`, color: "#fb7185", dashed: true, data: gpus.map((r) => [r.timestamp_ms, r.temp_c]) }],
-      " GiB",
+      " W",
       "°C",
       bounds
     );

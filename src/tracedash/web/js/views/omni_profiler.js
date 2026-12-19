@@ -324,6 +324,7 @@ export async function mountOmniProfiler(root, ctx) {
             <thead><tr>
               <th>${escapeHtml(t("col_kernel"))}</th>
               <th>${escapeHtml(t("col_category"))}</th>
+              <th>${escapeHtml(t("col_backend"))}</th>
               <th class="num">${escapeHtml(t("col_calls"))}</th>
               <th class="num">${escapeHtml(t("col_total_ms"))}</th>
               <th class="num">${escapeHtml(t("col_pct_gpu"))}</th>
@@ -335,6 +336,7 @@ export async function mountOmniProfiler(root, ctx) {
                   (k) => `<tr class="clickable" data-focus-name="${escapeHtml(k.name)}">
                     <td class="mono">${escapeHtml(k.name)}</td>
                     <td><span class="badge">${escapeHtml(k.category)}</span></td>
+                    <td class="mono muted">${escapeHtml(k.backend || "—")}</td>
                     <td class="num">${k.count}</td>
                     <td class="num">${k.total_ms.toFixed(3)}</td>
                     <td class="num">${k.pct_of_gpu_busy.toFixed(1)}%</td>
@@ -455,7 +457,7 @@ export async function mountOmniProfiler(root, ctx) {
         <div class="kpi-card">
           <div class="kpi-label">${escapeHtml(hasGpu ? t("prof_kpi_gpu_active") : t("prof_kpi_span"))}</div>
           <div class="kpi-value" style="color:${hasGpu ? "var(--green)" : "var(--accent)"};">${hasGpu ? `${rep.gpu_active_pct.toFixed(1)}%` : `${rep.trace_span_ms.toFixed(1)} ms`}</div>
-          <div class="kpi-sub">${escapeHtml(hasGpu ? `${t("prof_kpi_idle_bubble")}: ${rep.gpu_idle_pct.toFixed(1)}% · GPU span ${(rep.gpu_span_ms || rep.trace_span_ms).toFixed(1)} ms` : t("prof_kpi_cpu_flame"))}</div>
+          <div class="kpi-sub">${escapeHtml(hasGpu ? `${t("prof_kpi_idle_bubble")}: ${rep.gpu_idle_pct.toFixed(1)}% · GPU span ${(rep.gpu_span_ms || rep.trace_span_ms).toFixed(1)} ms` : t("cpu_only_na"))}</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">${escapeHtml(hasGpu ? t("prof_kpi_gpu_busy") : t("prof_kpi_cpu_ops"))}</div>

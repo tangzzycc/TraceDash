@@ -78,6 +78,36 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+_BACKEND_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Triton", re.compile(r"triton_|_triton_|^_fwd_kernel", re.I)),
+    ("AOTriton", re.compile(r"aotriton", re.I)),
+    ("Composable Kernel", re.compile(r"ck::tensor_operation|_ZN2ck\d+", re.I)),
+    ("rocBLAS / Tensile", re.compile(r"cijk_|rocblas|hipblas", re.I)),
+    ("cuBLAS / CUTLASS", re.compile(r"cublas|cutlass|nvjet", re.I)),
+    ("MIOpen / cuDNN", re.compile(r"miopen|cudnn", re.I)),
+    ("RCCL / NCCL", re.compile(r"rccl|nccl", re.I)),
+    (
+        "vLLM Custom",
+        re.compile(
+            r"wvsplitk|vllm|rdna35_|_gemma_|paged_?attention|gated_delta_rule|reshape_and_cache",
+            re.I,
+        ),
+    ),
+    ("ROCm Runtime", re.compile(r"rocclr|hipmemcpy|hipmemset", re.I)),
+    ("ATen / PyTorch", re.compile(r"at::native::|c10::", re.I)),
+)
+
+
+def classify_backend(name: str, cat: str = "") -> str:
+    """Identify the kernel implementation backend independently from semantic category."""
+    if cat.lower() in ("gpu_memcpy", "gpu_memset"):
+        return "Runtime Copy"
+    for label, pattern in _BACKEND_RULES:
+        if pattern.search(name):
+            return label
+    return "Other"
+
+
 def classify_kernel(name: str, cat: str = "") -> str:
     """Classify a raw GPU kernel or memcpy/memset event into a high-level category."""
     cat_low = cat.lower()

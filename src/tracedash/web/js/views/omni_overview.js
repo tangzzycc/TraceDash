@@ -28,6 +28,10 @@ export async function mountOmniOverview(root, ctx) {
   let activeRange = ctx.getRange ? ctx.getRange() : ctx.range;
   let fetchCtrl = null;
   let reqSeq = 0;
+  let frozen = false;
+  let frozenAtMs = 0;
+  let lastSampleTsMs = inst.latest_metrics?.timestamp_ms || 0;
+  let lastHealthy = inst.latest_metrics?.healthy ?? true;
 
   const modelName = inst.latest_metrics?.models?.[0] || inst.name;
   root.innerHTML = `
@@ -37,6 +41,8 @@ export async function mountOmniOverview(root, ctx) {
         <div class="page-sub">${escapeHtml(inst.base_url)} · ${escapeHtml(t("ov_model"))}: <span class="mono">${escapeHtml(modelName)}</span></div>
       </div>
       <div class="btn-row">
+        <span id="omni-freshness" class="badge badge-green">—</span>
+        <button id="btn-freeze-omni" class="btn btn-secondary btn-xs">⏸ ${escapeHtml(t("btn_freeze"))}</button>
         <button id="btn-goto-profiler" class="btn btn-primary btn-xs">${escapeHtml(t("ov_btn_open_timeline"))}</button>
         <div class="menu-wrap">
           <button id="btn-inst-more" class="btn btn-secondary btn-xs">${escapeHtml(t("more_btn"))} ▾</button>
@@ -142,6 +148,44 @@ export async function mountOmniOverview(root, ctx) {
   let diffStepChart = null;
   let rtChart = null;
   const gpuChart = initChart(root.querySelector("#chart-omni-gpu"), "omni-ops");
+
+  const freshnessEl = root.querySelector("#omni-freshness");
+  const freezeBtn = root.querySelector("#btn-freeze-omni");
+
+  function updateFreshnessBadge() {
+    if (!lastHealthy) {
+      freshnessEl.className = "badge badge-red";
+      freshnessEl.textContent = t("status_engine_down");
+      return;
+    }
+    if (frozen) {
+      const elapsed = Math.max(0, Math.round((Date.now() - frozenAtMs) / 1000));
+      freshnessEl.className = "badge badge-amber";
+      freshnessEl.textContent = `+${elapsed}s`;
+      return;
+    }
+    if (!lastSampleTsMs) {
+      freshnessEl.className = "badge";
+      freshnessEl.textContent = "—";
+      return;
+    }
+    const ageS = Math.max(0, (Date.now() - lastSampleTsMs) / 1000);
+    if (ageS > 10) {
+      freshnessEl.className = "badge badge-amber";
+      freshnessEl.textContent = `${t("status_stale")} (${ageS.toFixed(0)}s)`;
+    } else {
+      freshnessEl.className = "badge badge-green";
+      freshnessEl.textContent = `${t("status_fresh")} ${ageS.toFixed(1)}s`;
+    }
+  }
+
+  freezeBtn.addEventListener("click", () => {
+    frozen = !frozen;
+    frozenAtMs = Date.now();
+    freezeBtn.textContent = frozen ? `▶ ${t("btn_resume")}` : `⏸ ${t("btn_freeze")}`;
+    updateFreshnessBadge();
+    if (!frozen) refresh().catch(() => {});
+  });
 
   const moreBtn = root.querySelector("#btn-inst-more");
   const moreMenu = root.querySelector("#inst-more-menu");
@@ -376,6 +420,11 @@ export async function mountOmniOverview(root, ctx) {
     if (mySeq !== reqSeq || reqRange !== activeRange) return;
 
     const latest = mData.latest;
+    if (latest) {
+      lastSampleTsMs = latest.timestamp_ms || Date.now();
+      lastHealthy = latest.healthy ?? true;
+    }
+    updateFreshnessBadge();
     const extras = latest?.extras || {};
     const mods = new Set(extras.active_modalities || []);
     const s = mData.series || {};
@@ -519,13 +568,22 @@ export async function mountOmniOverview(root, ctx) {
   }
 
   await refresh();
-  const timer = setInterval(() => refresh().catch(() => {}), 3000);
+  const timer = setInterval(() => {
+    updateFreshnessBadge();
+    if (!frozen) refresh().catch(() => {});
+  }, 3000);
+  const ageTimer = setInterval(updateFreshnessBadge, 1000);
   return {
     onTick(frame) {
       const snap = frame.instances?.[inst.id];
       if (snap) {
-        renderDag(snap.extras);
-        renderKpis(snap);
+        lastSampleTsMs = snap.timestamp_ms || Date.now();
+        lastHealthy = snap.healthy ?? true;
+        updateFreshnessBadge();
+        if (!frozen) {
+          renderDag(snap.extras);
+          renderKpis(snap);
+        }
       }
     },
     onRangeChange(nextRange) {
@@ -537,6 +595,7 @@ export async function mountOmniOverview(root, ctx) {
     },
     destroy() {
       clearInterval(timer);
+      clearInterval(ageTimer);
       if (fetchCtrl) fetchCtrl.abort();
       document.removeEventListener("click", onDocClick);
       disposeChartsIn(root);

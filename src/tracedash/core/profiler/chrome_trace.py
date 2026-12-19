@@ -15,7 +15,7 @@ from tracedash.core.models import (
     OperatorStat,
     TraceAnalysisReport,
 )
-from tracedash.core.profiler.classifier import KERNEL_CATEGORIES, classify_kernel
+from tracedash.core.profiler.classifier import KERNEL_CATEGORIES, classify_backend, classify_kernel
 
 GPU_CATS = frozenset({"kernel", "gpu_memcpy", "gpu_memset"})
 RUNTIME_CATS = frozenset({"cuda_runtime", "cuda_driver", "hip_runtime", "hip_driver"})
@@ -302,6 +302,7 @@ def analyze_chrome_trace(
         KernelStat(
             name=_short_name(k_name),
             category=k_cat,
+            backend=classify_backend(k_name),
             count=int(stat[0]),
             total_ms=round(stat[1] / 1000.0, 3),
             pct_of_gpu_busy=round(100.0 * stat[1] / total_kernel_us, 2),
@@ -412,6 +413,8 @@ def diff_trace_reports(
     *,
     baseline_e2e_ms: float | None = None,
     candidate_e2e_ms: float | None = None,
+    baseline_meta: dict[str, Any] | None = None,
+    candidate_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compare baseline vs. candidate reports using full aggregates with count/per-call split."""
     busy_speedup = (
@@ -529,9 +532,41 @@ def diff_trace_reports(
             f"{c['candidate_ms']:.2f} ms | {c['delta_ms']:+.2f} ms | {ratio_s} |"
         )
 
+    b_meta = baseline_meta or {}
+    c_meta = candidate_meta or {}
+    warnings: list[str] = []
+    if b_meta.get("mode") and c_meta.get("mode") and b_meta["mode"] != c_meta["mode"]:
+        warnings.append(f"Capture mode differs ({b_meta['mode']} vs {c_meta['mode']}).")
+    if b_meta.get("model") and c_meta.get("model") and b_meta["model"] != c_meta["model"]:
+        warnings.append(f"Model differs ({b_meta['model']} vs {c_meta['model']}).")
+    if not b_meta.get("model") or not c_meta.get("model"):
+        warnings.append("Offline/partial metadata: verify identical model, shape, and warmup.")
+    if baseline.gpu_event_count == 0 or candidate.gpu_event_count == 0:
+        warnings.append("One or both traces contain 0 GPU kernel events.")
+
+    if warnings:
+        md_lines.append("")
+        for w in warnings:
+            md_lines.append(f"> Note: {w}")
+    md_lines.append(
+        "> Kernel delta decomposition: `count_delta = (cand_calls - base_calls) * base_avg`; "
+        "`per_call_delta = cand_calls * (cand_avg - base_avg)`."
+    )
+
     return {
         "baseline_file": baseline.trace_file,
         "candidate_file": candidate.trace_file,
+        "baseline_meta": {
+            "gpu_event_count": baseline.gpu_event_count,
+            "cpu_op_count": baseline.cpu_op_count,
+            **b_meta,
+        },
+        "candidate_meta": {
+            "gpu_event_count": candidate.gpu_event_count,
+            "cpu_op_count": candidate.cpu_op_count,
+            **c_meta,
+        },
+        "comparability_warnings": warnings,
         "gpu_busy_baseline_ms": baseline.gpu_busy_union_ms,
         "gpu_busy_candidate_ms": candidate.gpu_busy_union_ms,
         "gpu_busy_delta_ms": round(candidate.gpu_busy_union_ms - baseline.gpu_busy_union_ms, 3),

@@ -3,7 +3,20 @@ import { disposeChartsIn, escapeHtml, initChart, resizeChart, setCategoryBarOpti
 import { t } from "../i18n.js";
 import { CATEGORY_COLORS, TraceTimelineViewer } from "../timeline.js";
 
+const LAST_DIR_KEY = "tracedash_last_scan_dir";
+
+function fmtSize(bytes) {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function fmtTime(ms) {
+  const d = new Date(ms);
+  return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+}
+
 export async function mountTraceLab(root) {
+  const savedDir = localStorage.getItem(LAST_DIR_KEY) || "";
   root.innerHTML = `
     <div class="page-header">
       <div>
@@ -14,15 +27,27 @@ export async function mountTraceLab(root) {
 
     <div class="grid-2">
       <div class="card">
-        <div class="card-header"><h3 class="card-title">${escapeHtml(t("lab_import_title"))}</h3></div>
-        <form id="import-form" class="form-stack">
+        <div class="card-header">
+          <h3 class="card-title">${escapeHtml(t("lab_dir_title"))}</h3>
+          <button type="button" id="btn-toggle-upload" class="btn btn-secondary btn-xs">${escapeHtml(t("lab_upload_toggle"))}</button>
+        </div>
+        <form id="dir-scan-form" class="form-stack">
+          <div style="display:flex; gap:8px; align-items:center;">
+            <input type="text" id="dir-path-input" name="dir_path" value="${escapeHtml(savedDir)}" placeholder="${escapeHtml(t("lab_dir_ph"))}" style="flex:1;" class="mono" />
+            <button type="submit" class="btn btn-primary btn-xs">${escapeHtml(t("lab_btn_scan"))}</button>
+            <button type="button" id="btn-import-all-dir" class="btn btn-secondary btn-xs" disabled>${escapeHtml(t("lab_btn_import_all"))}</button>
+          </div>
+          <div id="quick-dirs-bar" class="history-pills"></div>
+          <span id="import-status" class="muted" style="font-size:12px;"></span>
+        </form>
+
+        <form id="import-form" class="form-stack" style="display:none; padding-top:8px; border-top:1px solid var(--border-subtle);">
           <div class="form-row">
             <label><span>${escapeHtml(t("lab_import_file"))}</span><input type="file" name="file" accept=".json,.gz" required /></label>
             <label><span>${escapeHtml(t("lab_import_label"))}</span><input type="text" name="label" placeholder="${escapeHtml(t("lab_import_ph"))}" /></label>
           </div>
           <div class="btn-row">
             <button type="submit" class="btn btn-primary btn-xs">${escapeHtml(t("lab_btn_import"))}</button>
-            <span id="import-status" class="muted" style="font-size:12px;"></span>
           </div>
         </form>
       </div>
@@ -43,10 +68,19 @@ export async function mountTraceLab(root) {
       </div>
     </div>
 
+    <div id="dir-results-card" class="card" style="display:none;">
+      <div class="card-header">
+        <h3 id="dir-results-title" class="card-title"></h3>
+        <span id="dir-results-hint" class="card-hint"></span>
+      </div>
+      <div id="dir-results-table" class="table-wrap"></div>
+    </div>
+
     <div id="lab-timeline-mount"></div>
 
     <div id="diff-result-card" class="card" style="display:none;">
       <div class="card-header"><h3 class="card-title">${escapeHtml(t("lab_diff_result"))}</h3></div>
+      <div id="diff-warnings" style="display:none;" class="alert-strip" style="margin:0;"></div>
       <div id="diff-kpis" class="kpi-grid-4"></div>
       <div id="diff-md" class="md-box"></div>
       <div id="diff-kernels" class="table-wrap"></div>
@@ -67,11 +101,25 @@ export async function mountTraceLab(root) {
   `;
 
   const statusEl = root.querySelector("#import-status");
+  const dirInput = root.querySelector("#dir-path-input");
+  const btnImportAllDir = root.querySelector("#btn-import-all-dir");
+  const dirResultsCard = root.querySelector("#dir-results-card");
+  const dirResultsTitle = root.querySelector("#dir-results-title");
+  const dirResultsHint = root.querySelector("#dir-results-hint");
+  const dirResultsTable = root.querySelector("#dir-results-table");
+  const uploadForm = root.querySelector("#import-form");
   const tlMount = root.querySelector("#lab-timeline-mount");
+
   let catChart = null;
   let activeReport = null;
   let viewer = null;
   let lastMarkdown = "";
+  let lastScannedDir = null;
+  let lastScannedFiles = [];
+
+  root.querySelector("#btn-toggle-upload").addEventListener("click", () => {
+    uploadForm.style.display = uploadForm.style.display === "none" ? "flex" : "none";
+  });
 
   function renderCatChart(rep) {
     if (!rep) return;
@@ -102,13 +150,18 @@ export async function mountTraceLab(root) {
     activeReport = rep;
     if (rep) {
       root.querySelector("#lab-summary-card").style.display = "flex";
-      root.querySelector("#lab-summary-title").textContent = `${d.prompt_preview || pid} · GPU Busy ${rep.gpu_busy_union_ms} ms (${rep.gpu_active_pct}% Active)`;
+      const activeText =
+        rep.gpu_event_count > 0
+          ? `GPU Busy ${rep.gpu_busy_union_ms} ms (${rep.gpu_active_pct}% Active)`
+          : t("cpu_only_na");
+      root.querySelector("#lab-summary-title").textContent = `${d.prompt_preview || pid} · ${activeText}`;
       requestAnimationFrame(() => renderCatChart(rep));
       root.querySelector("#lab-top-table").innerHTML = `
         <table>
           <thead><tr>
             <th>${escapeHtml(t("col_kernel"))}</th>
             <th>${escapeHtml(t("col_category"))}</th>
+            <th>${escapeHtml(t("col_backend"))}</th>
             <th class="num">${escapeHtml(t("col_total_ms"))}</th>
             <th class="num">${escapeHtml(t("col_pct_gpu"))}</th>
           </tr></thead>
@@ -119,6 +172,7 @@ export async function mountTraceLab(root) {
                 (item) => `<tr class="clickable" data-focus="${escapeHtml(item.name)}">
                   <td class="mono">${escapeHtml(item.name)}</td>
                   <td><span class="badge">${escapeHtml(item.category || "CPU Op")}</span></td>
+                  <td class="mono muted">${escapeHtml(item.backend || "—")}</td>
                   <td class="num">${(item.total_ms ?? item.self_cpu_ms).toFixed(2)}</td>
                   <td class="num">${(item.pct_of_gpu_busy ?? 0).toFixed(1)}%</td>
                 </tr>`
@@ -132,6 +186,128 @@ export async function mountTraceLab(root) {
     }
     statusEl.textContent = "";
   }
+
+  async function scanDirectory(rawPath) {
+    const dir = (rawPath || "").trim();
+    if (!dir) return;
+    dirInput.value = dir;
+    localStorage.setItem(LAST_DIR_KEY, dir);
+    statusEl.textContent = `${t("lab_btn_scan")} ${dir}…`;
+    try {
+      const res = await apiJson(`/api/profiles/scan-dir?path=${encodeURIComponent(dir)}`);
+      lastScannedDir = res.directory;
+      lastScannedFiles = res.files || [];
+      dirResultsCard.style.display = "flex";
+      dirResultsTitle.textContent = `${res.directory}`;
+      dirResultsHint.textContent = `${t("lab_dir_found_prefix")} ${res.total_found} ${t("lab_dir_found_suffix")}`;
+      btnImportAllDir.disabled = lastScannedFiles.length === 0;
+
+      if (!lastScannedFiles.length) {
+        dirResultsTable.innerHTML = `<div class="muted" style="padding:12px;">${escapeHtml(t("lab_dir_empty"))}</div>`;
+      } else {
+        dirResultsTable.innerHTML = `
+          <table>
+            <thead><tr>
+              <th>File</th>
+              <th class="num">Size</th>
+              <th class="num">Modified</th>
+              <th>Status</th>
+              <th></th>
+            </tr></thead>
+            <tbody>
+              ${lastScannedFiles
+                .map(
+                  (f) => `<tr>
+                    <td class="mono">${escapeHtml(f.rel_path)}</td>
+                    <td class="num">${fmtSize(f.size_bytes)}</td>
+                    <td class="num muted">${fmtTime(f.mtime_ms)}</td>
+                    <td><span class="badge ${f.existing_profile_id ? "badge-green" : ""}">${escapeHtml(f.existing_profile_id ? t("lab_status_imported") : t("lab_status_new"))}</span></td>
+                    <td>
+                      ${
+                        f.existing_profile_id
+                          ? `<button class="btn btn-secondary btn-xs" data-dir-open="${escapeHtml(f.existing_profile_id)}">${escapeHtml(t("lab_btn_open"))}</button>`
+                          : `<button class="btn btn-primary btn-xs" data-dir-import="${escapeHtml(f.path)}">${escapeHtml(t("lab_btn_import_open"))}</button>`
+                      }
+                    </td>
+                  </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>`;
+        dirResultsTable.querySelectorAll("[data-dir-open]").forEach((btn) => {
+          btn.addEventListener("click", () => inspectProfile(btn.dataset.dirOpen));
+        });
+        dirResultsTable.querySelectorAll("[data-dir-import]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            btn.disabled = true;
+            statusEl.textContent = t("lab_importing");
+            try {
+              const resImp = await apiJson("/api/profiles/import-path", {
+                method: "POST",
+                body: JSON.stringify({ directory: lastScannedDir, paths: [btn.dataset.dirImport] }),
+              });
+              await refreshList(false);
+              await scanDirectory(lastScannedDir);
+              const first = resImp.profiles?.[0];
+              if (first) await inspectProfile(first.profile_id);
+            } catch (err) {
+              statusEl.textContent = `${t("lab_import_fail")}: ${err.message}`;
+            }
+          });
+        });
+      }
+      statusEl.textContent = "";
+    } catch (err) {
+      dirResultsCard.style.display = "none";
+      btnImportAllDir.disabled = true;
+      statusEl.textContent = `${err.message}`;
+    }
+  }
+
+  async function loadQuickDirs() {
+    try {
+      const dirs = await apiJson("/api/profiles/scan-dirs");
+      const bar = root.querySelector("#quick-dirs-bar");
+      bar.innerHTML = dirs
+        .map(
+          (d) =>
+            `<button type="button" class="history-pill" data-quick-dir="${escapeHtml(d.path)}" title="${escapeHtml(d.path)}">${escapeHtml(d.label)}</button>`
+        )
+        .join("");
+      bar.querySelectorAll("[data-quick-dir]").forEach((btn) => {
+        btn.addEventListener("click", () => scanDirectory(btn.dataset.quickDir));
+      });
+      if (!dirInput.value && dirs.length) {
+        dirInput.value = dirs[0].path;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  root.querySelector("#dir-scan-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    scanDirectory(dirInput.value);
+  });
+
+  btnImportAllDir.addEventListener("click", async () => {
+    if (!lastScannedDir) return;
+    btnImportAllDir.disabled = true;
+    statusEl.textContent = t("lab_importing");
+    try {
+      const res = await apiJson("/api/profiles/import-path", {
+        method: "POST",
+        body: JSON.stringify({ directory: lastScannedDir, max_files: 20 }),
+      });
+      await refreshList(false);
+      await scanDirectory(lastScannedDir);
+      statusEl.textContent = `+${res.imported_count} imported (${res.reused_count} reused).`;
+    } catch (err) {
+      statusEl.textContent = `${t("lab_import_fail")}: ${err.message}`;
+    } finally {
+      btnImportAllDir.disabled = false;
+    }
+  });
 
   async function refreshList(autoOpen = false) {
     const runs = (await apiJson("/api/profiles?limit=50")).filter((r) => r.analysis);
@@ -185,8 +361,8 @@ export async function mountTraceLab(root) {
                 <td>${escapeHtml(r.prompt_preview || r.analysis.trace_file)}</td>
                 <td><span class="badge">${escapeHtml(r.mode)}</span></td>
                 <td class="num">${r.analysis.trace_span_ms.toFixed(2)}</td>
-                <td class="num">${r.analysis.gpu_busy_union_ms.toFixed(2)}</td>
-                <td class="num">${r.analysis.gpu_active_pct.toFixed(1)}%</td>
+                <td class="num">${r.analysis.gpu_event_count > 0 ? r.analysis.gpu_busy_union_ms.toFixed(2) : "—"}</td>
+                <td class="num">${r.analysis.gpu_event_count > 0 ? `${r.analysis.gpu_active_pct.toFixed(1)}%` : "N/A"}</td>
                 <td>
                   <div class="btn-row">
                     <button class="btn btn-secondary btn-xs" data-inspect="${escapeHtml(r.profile_id)}">${escapeHtml(t("lab_btn_open"))}</button>
@@ -205,6 +381,7 @@ export async function mountTraceLab(root) {
       btn.addEventListener("click", async () => {
         await apiJson(`/api/profiles/${encodeURIComponent(btn.dataset.delProf)}`, { method: "DELETE" });
         await refreshList(false);
+        if (lastScannedDir) await scanDirectory(lastScannedDir);
       });
     });
     if (autoOpen && runs.length && !viewer) {
@@ -212,7 +389,7 @@ export async function mountTraceLab(root) {
     }
   }
 
-  root.querySelector("#import-form").addEventListener("submit", async (e) => {
+  uploadForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
     statusEl.textContent = t("lab_importing");
@@ -236,6 +413,18 @@ export async function mountTraceLab(root) {
     lastMarkdown = d.markdown_table;
     root.querySelector("#btn-copy-md").disabled = false;
     root.querySelector("#diff-result-card").style.display = "flex";
+
+    const warnEl = root.querySelector("#diff-warnings");
+    if (d.comparability_warnings?.length) {
+      warnEl.style.display = "flex";
+      warnEl.style.margin = "0";
+      warnEl.innerHTML = `<div class="alert-strip-items">${d.comparability_warnings
+        .map((w) => `<span>⚠ ${escapeHtml(w)}</span>`)
+        .join("")}</div>`;
+    } else {
+      warnEl.style.display = "none";
+    }
+
     const spColor = (x) => (x == null ? "var(--text)" : x >= 1.0 ? "var(--green)" : "var(--red)");
     const e2eCard =
       d.client_e2e_speedup != null
@@ -284,7 +473,7 @@ export async function mountTraceLab(root) {
     statusEl.textContent = t("lab_copied_md");
   });
 
-  await refreshList(true);
+  await Promise.all([loadQuickDirs(), refreshList(true)]);
   return {
     onThemeChange() {
       if (viewer) viewer.render();

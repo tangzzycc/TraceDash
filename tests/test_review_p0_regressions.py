@@ -354,5 +354,109 @@ def test_imported_no_host_hw_same_diff_rejected_and_duplicate_stage_artifacts(
         # 4. Profile listing filters strictly by instance_id BEFORE limit.
         only_inst = tc.get(f"/api/profiles?instance_id={inst['id']}").json()
         assert len(only_inst) == 1 and only_inst[0]["profile_id"] == prof["profile_id"]
+        # Slim list payload omits bulky all_kernels while detail keeps them.
+        assert only_inst[0]["analysis"]["all_kernels"] == []
+        full_det = tc.get(f"/api/profiles/{prof['profile_id']}").json()
+        assert len(full_det["analysis"]["all_kernels"]) >= 1
         empty_other = tc.get("/api/profiles?instance_id=omni_nonexistent").json()
         assert empty_other == []
+
+
+def test_directory_scan_zero_copy_import_safe_delete_and_kernel_backend(tmp_path: Path) -> None:
+    """Test Trace Lab directory scan, zero-copy import, external file preservation, and backends."""
+    ext_dir = tmp_path / "external_profiles"
+    sub = ext_dir / "20261219-010000_run1"
+    sub.mkdir(parents=True)
+    f1 = _write_trace(
+        ext_dir / "run_a.pt.trace.json.gz",
+        [
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "Cijk_Alik_Bljk_MT64",
+                "ts": 100,
+                "dur": 400,
+                "pid": 0,
+                "tid": 1,
+            },
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "triton_fused_rms_norm",
+                "ts": 600,
+                "dur": 200,
+                "pid": 0,
+                "tid": 1,
+            },
+        ],
+    )
+    f2 = _write_trace(
+        sub / "trace_rank0.json.gz",
+        [
+            {
+                "ph": "X",
+                "cat": "kernel",
+                "name": "aotriton_flash_attn_fwd",
+                "ts": 100,
+                "dur": 500,
+                "pid": 0,
+                "tid": 1,
+            },
+        ],
+    )
+    # Frontend-only trace should be skipped by default scan.
+    _write_trace(
+        ext_dir / "run_a.async_llm.pt.trace.json.gz",
+        [{"ph": "X", "cat": "cpu_op", "name": "frontend", "ts": 1, "dur": 10, "pid": 1, "tid": 1}],
+    )
+
+    settings = Settings(data_dir=tmp_path / "data")
+    app = create_app(
+        settings,
+        hardware=HardwareCollector(probes=[HostProbe()]),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(404))),
+        start_collectors=False,
+    )
+
+    with TestClient(app) as tc:
+        scan = tc.get(f"/api/profiles/scan-dir?path={ext_dir}")
+        assert scan.status_code == 200
+        scan_data = scan.json()
+        assert scan_data["total_found"] == 2
+        assert all("async_llm" not in item["name"] for item in scan_data["files"])
+
+        imp = tc.post("/api/profiles/import-path", json={"directory": str(ext_dir)})
+        assert imp.status_code == 200
+        imp_data = imp.json()
+        assert imp_data["imported_count"] == 2
+        assert imp_data["reused_count"] == 0
+
+        # Re-importing the same directory reuses existing records without duplicates.
+        imp2 = tc.post("/api/profiles/import-path", json={"directory": str(ext_dir)})
+        assert imp2.status_code == 200
+        assert imp2.json()["imported_count"] == 0
+        assert imp2.json()["reused_count"] == 2
+
+        # Check separated semantic category vs implementation backend.
+        pid_a = next(
+            p["profile_id"] for p in imp_data["profiles"] if p["analysis"]["trace_file"] == f1.name
+        )
+        det_a = tc.get(f"/api/profiles/{pid_a}").json()
+        by_name = {k["name"]: k for k in det_a["analysis"]["top_kernels"]}
+        assert by_name["Cijk_Alik_Bljk_MT64"]["backend"] == "rocBLAS / Tensile"
+        assert by_name["triton_fused_rms_norm"]["backend"] == "Triton"
+
+        # Deleting a directory-imported profile MUST preserve the external original file on disk!
+        assert tc.delete(f"/api/profiles/{pid_a}").status_code == 200
+        assert f1.is_file() and f2.is_file()
+
+        # Deleting an uploaded copy inside imported_traces_dir DOES clean TraceDash's own copy.
+        up = tc.post(
+            "/api/profiles/import?label=owned",
+            files={"file": ("owned.trace.json.gz", f1.read_bytes(), "application/gzip")},
+        )
+        assert up.status_code == 200
+        owned_path = Path(up.json()["trace_files"][0])
+        assert owned_path.is_file()
+        assert tc.delete(f"/api/profiles/{up.json()['profile_id']}").status_code == 200
+        assert not owned_path.is_file()

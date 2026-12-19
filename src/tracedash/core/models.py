@@ -87,6 +87,7 @@ class KernelCategoryStat(BaseModel):
 class KernelStat(BaseModel):
     name: str
     category: str
+    backend: str = ""
     count: int
     total_ms: float
     pct_of_gpu_busy: float

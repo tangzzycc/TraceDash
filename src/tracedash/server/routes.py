@@ -31,7 +31,11 @@ from tracedash.core.profiler import (
     build_trace_timeline,
     diff_trace_reports,
 )
-from tracedash.core.profiler.orchestrator import make_artifact
+from tracedash.core.profiler.orchestrator import (
+    _is_frontend_trace,
+    _is_trace_file,
+    make_artifact,
+)
 from tracedash.server.otlp import parse_otlp_json_payload
 from tracedash.server.proxy import (
     run_image_request,
@@ -100,6 +104,12 @@ class TraceDiffBody(BaseModel):
     baseline_profile_id: str
     candidate_profile_id: str
     top_n: int = Field(default=15, ge=1, le=50)
+
+
+class ImportPathBody(BaseModel):
+    paths: list[str] = Field(default_factory=list)
+    directory: str | None = None
+    max_files: int = Field(default=20, ge=1, le=100)
 
 
 def _state(request: Request) -> TraceDashState:
@@ -483,6 +493,164 @@ def build_router() -> APIRouter:
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    @router.get("/api/profiles/scan-dirs")
+    async def list_suggested_scan_dirs(request: Request) -> list[dict[str, Any]]:
+        st = _state(request)
+        seen: set[str] = set()
+        candidates: list[tuple[str, str]] = []
+        for inst in st.store.list_instances():
+            if inst.profiler_dir:
+                candidates.append((inst.profiler_dir, f"{inst.name} profiler_dir"))
+        candidates.append((str(st.settings.imported_traces_dir), "TraceDash imported_traces"))
+        for default_p in ("/tmp/tracedash_traces", "/tmp/tracedash_omni_traces"):
+            candidates.append((default_p, Path(default_p).name))
+
+        out: list[dict[str, Any]] = []
+        for raw_p, label in candidates:
+            try:
+                resolved = str(Path(raw_p).expanduser().resolve())
+            except OSError:
+                continue
+            if resolved in seen or not Path(resolved).is_dir():
+                continue
+            seen.add(resolved)
+            out.append({"path": resolved, "label": label})
+        return out
+
+    @router.get("/api/profiles/scan-dir")
+    async def scan_trace_directory(
+        request: Request,
+        path: str = Query(..., min_length=1),
+        include_frontend: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        st = _state(request)
+        try:
+            root_dir = Path(path).expanduser().resolve()
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid path: {exc}") from exc
+        if not root_dir.exists() or not root_dir.is_dir():
+            raise HTTPException(status_code=404, detail=f"Directory not found: {root_dir}")
+
+        # Build lookup of already-registered trace paths -> profile_id
+        existing_by_path: dict[str, str] = {}
+        for run in st.store.list_profile_runs(limit=200):
+            for tf in run.trace_files:
+                existing_by_path[str(Path(tf).resolve())] = run.profile_id
+
+        found_files: list[dict[str, Any]] = []
+        for p in root_dir.rglob("*"):
+            try:
+                rel = p.relative_to(root_dir)
+                if len(rel.parts) > 5 or not p.is_file() or not _is_trace_file(p):
+                    continue
+                if not include_frontend and _is_frontend_trace(p):
+                    continue
+                stat = p.stat()
+                if stat.st_size <= 0:
+                    continue
+                abs_str = str(p.resolve())
+                found_files.append(
+                    {
+                        "path": abs_str,
+                        "rel_path": str(rel),
+                        "name": p.name,
+                        "size_bytes": stat.st_size,
+                        "mtime_ms": int(stat.st_mtime * 1000),
+                        "existing_profile_id": existing_by_path.get(abs_str),
+                    }
+                )
+            except OSError:
+                continue
+        found_files.sort(key=lambda item: item["mtime_ms"], reverse=True)
+        return {
+            "directory": str(root_dir),
+            "total_found": len(found_files),
+            "files": found_files[:200],
+        }
+
+    @router.post("/api/profiles/import-path")
+    async def import_trace_from_path(
+        body: ImportPathBody,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        """Register local trace files by reference (zero-copy, preserves originals)."""
+        st = _state(request)
+        _check_auth(st, authorization)
+
+        target_paths: list[Path] = []
+        base_dir: Path | None = None
+        if body.directory:
+            base_dir = Path(body.directory).expanduser().resolve()
+            if not base_dir.is_dir():
+                raise HTTPException(status_code=404, detail=f"Directory not found: {base_dir}")
+            if not body.paths:
+                candidates = [
+                    p
+                    for p in base_dir.rglob("*")
+                    if p.is_file()
+                    and _is_trace_file(p)
+                    and not _is_frontend_trace(p)
+                    and p.stat().st_size > 0
+                ]
+                candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                target_paths = candidates[: body.max_files]
+        for raw_p in body.paths[: body.max_files]:
+            p = Path(raw_p).expanduser().resolve()
+            if not p.is_file() or not _is_trace_file(p):
+                raise HTTPException(status_code=400, detail=f"Not a valid trace file: {raw_p}")
+            target_paths.append(p)
+
+        if not target_paths:
+            raise HTTPException(status_code=400, detail="No valid trace files selected.")
+
+        existing_by_path: dict[str, ProfileRunRecord] = {}
+        for run in st.store.list_profile_runs(limit=200):
+            for tf in run.trace_files:
+                existing_by_path[str(Path(tf).resolve())] = run
+
+        imported: list[dict[str, Any]] = []
+        skipped: list[str] = []
+        errors: list[str] = []
+
+        for p in target_paths:
+            abs_str = str(p.resolve())
+            if abs_str in existing_by_path:
+                imported.append(existing_by_path[abs_str].model_dump())
+                skipped.append(abs_str)
+                continue
+            try:
+                report = await asyncio.to_thread(analyze_chrome_trace, p)
+            except Exception as exc:
+                errors.append(f"{p.name}: {exc}")
+                continue
+            profile_id = f"dir_{uuid.uuid4().hex[:10]}"
+            art = make_artifact(p, base_dir)
+            label = art.label if base_dir is None else str(p.relative_to(base_dir))
+            now_ms = int(time.time() * 1000)
+            rec = ProfileRunRecord(
+                profile_id=profile_id,
+                instance_id="offline",
+                mode="imported",
+                status="completed",
+                started_ms=int(p.stat().st_mtime * 1000) or now_ms,
+                finished_ms=now_ms,
+                prompt_preview=label[:200],
+                trace_files=[abs_str],
+                artifacts=[art],
+                primary_artifact_id=art.artifact_id,
+                analysis=report,
+            )
+            st.store.save_profile_run(rec)
+            imported.append(rec.model_dump())
+
+        return {
+            "imported_count": len(imported) - len(skipped),
+            "reused_count": len(skipped),
+            "errors": errors,
+            "profiles": imported,
+        }
+
     @router.get("/api/profiles")
     async def list_profiles(
         request: Request,
@@ -496,6 +664,12 @@ def build_router() -> APIRouter:
             d = r.model_dump()
             if not d.get("artifacts") and r.trace_files:
                 d["artifacts"] = [a.model_dump() for a in _ensure_artifacts(r)]
+            # Slim list payload: strip bulky all_kernels, density_buckets, and inline media blobs
+            if d.get("analysis"):
+                d["analysis"]["all_kernels"] = []
+                d["analysis"]["density_buckets"] = []
+            if d.get("request_metrics"):
+                d["request_metrics"]["media_base64"] = None
             out.append(d)
         return out
 
@@ -549,9 +723,22 @@ def build_router() -> APIRouter:
     ) -> dict[str, Any]:
         st = _state(request)
         _check_auth(st, authorization)
+        rec = st.store.get_profile_run(profile_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Profile run not found")
         deleted = st.store.delete_profile_run(profile_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Profile run not found")
+        # Safe cleanup boundary: ONLY unlink files owned inside TraceDash's imported_traces_dir;
+        # external user/engine trace directories are strictly preserved untouched.
+        owned_root = st.settings.imported_traces_dir.resolve()
+        for fpath in rec.trace_files:
+            try:
+                p = Path(fpath).resolve()
+                if p.is_file() and owned_root in p.parents:
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
         return {"deleted": True, "profile_id": profile_id}
 
     @router.get("/api/profiles/{profile_id}/raw/{file_ref:path}")
@@ -690,6 +877,18 @@ def build_router() -> APIRouter:
             top_n=body.top_n,
             baseline_e2e_ms=base_e2e,
             candidate_e2e_ms=cand_e2e,
+            baseline_meta={
+                "profile_id": base.profile_id,
+                "mode": base.mode,
+                "instance_id": base.instance_id,
+                "model": base.request_metrics.model if base.request_metrics else "",
+            },
+            candidate_meta={
+                "profile_id": cand.profile_id,
+                "mode": cand.mode,
+                "instance_id": cand.instance_id,
+                "model": cand.request_metrics.model if cand.request_metrics else "",
+            },
         )
 
     # -- OTLP Trace Receiver & Query --
