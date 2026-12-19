@@ -24,13 +24,14 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from tracedash import __version__
-from tracedash.core.models import InstanceConfig, ProfileRunRecord
+from tracedash.core.models import InstanceConfig, ProfileArtifact, ProfileRunRecord
 from tracedash.core.profiler import (
     ProfileBusyError,
     analyze_chrome_trace,
     build_trace_timeline,
     diff_trace_reports,
 )
+from tracedash.core.profiler.orchestrator import make_artifact
 from tracedash.server.otlp import parse_otlp_json_payload
 from tracedash.server.proxy import (
     run_image_request,
@@ -112,6 +113,53 @@ def _check_auth(state: TraceDashState, authorization: str | None) -> None:
     expected = f"Bearer {token}"
     if authorization != expected:
         raise HTTPException(status_code=401, detail="Invalid or missing Bearer token")
+
+
+def _ensure_artifacts(rec: ProfileRunRecord) -> list[ProfileArtifact]:
+    if rec.artifacts:
+        return rec.artifacts
+    return [make_artifact(Path(f)) for f in rec.trace_files]
+
+
+def _resolve_artifact(
+    rec: ProfileRunRecord,
+    file_ref: str | None = None,
+) -> tuple[ProfileArtifact | None, Path | None]:
+    """Resolve a profile artifact deterministically by artifact_id, rel_path, or basename."""
+    artifacts = _ensure_artifacts(rec)
+    if file_ref:
+        ref = file_ref.strip().lstrip("/")
+        for art in artifacts:
+            p = Path(art.abs_path)
+            if not p.is_file():
+                continue
+            if (
+                art.artifact_id == ref
+                or art.rel_path == ref
+                or f"{p.parent.name}/{p.name}" == ref
+                or p.name == ref
+            ):
+                return art, p
+        return None, None
+
+    if rec.primary_artifact_id:
+        for art in artifacts:
+            if art.artifact_id == rec.primary_artifact_id:
+                p = Path(art.abs_path)
+                if p.is_file():
+                    return art, p
+
+    if rec.analysis is not None:
+        for art in artifacts:
+            p = Path(art.abs_path)
+            if p.name == rec.analysis.trace_file and p.is_file():
+                return art, p
+
+    for art in artifacts:
+        p = Path(art.abs_path)
+        if p.is_file():
+            return art, p
+    return None, None
 
 
 def _parse_range_ms(range_str: str) -> int:
@@ -439,35 +487,49 @@ def build_router() -> APIRouter:
     async def list_profiles(
         request: Request,
         limit: int = Query(default=40, ge=1, le=200),
+        instance_id: str | None = Query(default=None),
     ) -> list[dict[str, Any]]:
         st = _state(request)
-        return [r.model_dump() for r in st.store.list_profile_runs(limit=limit)]
+        runs = st.store.list_profile_runs(limit=limit, instance_id=instance_id)
+        out = []
+        for r in runs:
+            d = r.model_dump()
+            if not d.get("artifacts") and r.trace_files:
+                d["artifacts"] = [a.model_dump() for a in _ensure_artifacts(r)]
+            out.append(d)
+        return out
 
     @router.get("/api/profiles/{profile_id}")
     async def get_profile(
         profile_id: str,
         request: Request,
         file: str | None = Query(default=None),
+        artifact_id: str | None = Query(default=None),
     ) -> dict[str, Any]:
         st = _state(request)
         rec = st.store.get_profile_run(profile_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="Profile run not found")
         payload = rec.model_dump()
-        if file:
-            for fpath in rec.trace_files:
-                p = Path(fpath)
-                if (p.name == file or f"{p.parent.name}/{p.name}" == file) and p.is_file():
-                    rep = await asyncio.to_thread(analyze_chrome_trace, p)
-                    payload["analysis"] = rep.model_dump()
-                    break
+        artifacts = _ensure_artifacts(rec)
+        payload["artifacts"] = [a.model_dump() for a in artifacts]
+        selected_ref = artifact_id or file
+        resolved_art, resolved_path = _resolve_artifact(rec, selected_ref)
+        if selected_ref and resolved_path is None:
+            raise HTTPException(status_code=404, detail="Requested trace artifact not found")
+        if resolved_art is not None:
+            payload["selected_artifact_id"] = resolved_art.artifact_id
+        if selected_ref and resolved_path is not None:
+            rep = await asyncio.to_thread(analyze_chrome_trace, resolved_path)
+            payload["analysis"] = rep.model_dump()
+
         hw_window: list[dict[str, Any]] = []
-        if rec.started_ms and rec.finished_ms:
-            hw_rows = st.store.query_hardware(
-                from_ms=rec.started_ms - 1000,
-                to_ms=rec.finished_ms + 1000,
-            )
-            hw_window = [r.model_dump() for r in hw_rows]
+        if rec.mode != "imported":
+            win_start = rec.capture_started_ms or rec.started_ms
+            win_end = rec.capture_finished_ms or rec.finished_ms
+            if win_start and win_end:
+                hw_rows = st.store.query_hardware(from_ms=win_start - 500, to_ms=win_end + 500)
+                hw_window = [r.model_dump() for r in hw_rows]
         spans = (
             [s.model_dump() for s in st.store.get_trace_spans(rec.request_id)]
             if rec.request_id
@@ -492,73 +554,64 @@ def build_router() -> APIRouter:
             raise HTTPException(status_code=404, detail="Profile run not found")
         return {"deleted": True, "profile_id": profile_id}
 
-    @router.get("/api/profiles/{profile_id}/raw/{filename}")
+    @router.get("/api/profiles/{profile_id}/raw/{file_ref:path}")
     async def get_profile_raw_file(
         profile_id: str,
-        filename: str,
+        file_ref: str,
         request: Request,
     ) -> FileResponse:
         st = _state(request)
         rec = st.store.get_profile_run(profile_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="Profile run not found")
-        for fpath in rec.trace_files:
-            p = Path(fpath)
-            if p.name == filename and p.is_file():
-                return FileResponse(p, filename=p.name, media_type="application/octet-stream")
-        raise HTTPException(status_code=404, detail="Trace file not found for this profile")
+        if ".." in Path(file_ref).parts:
+            raise HTTPException(status_code=404, detail="Invalid trace artifact reference")
+        _, target = _resolve_artifact(rec, file_ref)
+        if target is None:
+            raise HTTPException(status_code=404, detail="Trace file not found for this profile")
+        return FileResponse(target, filename=target.name, media_type="application/octet-stream")
 
     @router.get("/api/profiles/{profile_id}/timeline")
     async def get_profile_timeline(
         profile_id: str,
         request: Request,
         file: str | None = Query(default=None),
+        artifact_id: str | None = Query(default=None),
     ) -> dict[str, Any]:
         st = _state(request)
         rec = st.store.get_profile_run(profile_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="Profile run not found")
-        target: Path | None = None
-        if file:
-            for fpath in rec.trace_files:
-                p = Path(fpath)
-                if (p.name == file or f"{p.parent.name}/{p.name}" == file) and p.is_file():
-                    target = p
-                    break
-        if target is None and rec.analysis is not None:
-            for fpath in rec.trace_files:
-                p = Path(fpath)
-                if p.name == rec.analysis.trace_file and p.is_file():
-                    target = p
-                    break
-        if target is None:
-            for fpath in rec.trace_files:
-                p = Path(fpath)
-                if p.is_file():
-                    target = p
-                    break
+        selected_ref = artifact_id or file
+        resolved_art, target = _resolve_artifact(rec, selected_ref)
         if target is None:
             raise HTTPException(status_code=404, detail="Trace file no longer exists on disk")
         timeline = await asyncio.to_thread(build_trace_timeline, target)
+        timeline["artifact_id"] = resolved_art.artifact_id if resolved_art else None
+        timeline["artifact_label"] = resolved_art.label if resolved_art else target.name
+
         hw_window: list[dict[str, Any]] = []
-        if rec.started_ms and rec.finished_ms:
-            hw_rows = st.store.query_hardware(
-                from_ms=rec.started_ms - 500,
-                to_ms=rec.finished_ms + 500,
-            )
-            hw_window = [
-                {
-                    "ts_ms": r.timestamp_ms,
-                    "util": r.util_compute_pct,
-                    "power_w": r.power_w,
-                    "mem_gib": round(
-                        ((r.mem_used_bytes or 0) + (r.gtt_used_bytes or 0)) / 1024**3, 2
-                    ),
-                }
-                for r in hw_rows
-                if r.kind == "gpu"
-            ]
+        capture_window: list[int] | None = None
+        if rec.mode != "imported":
+            win_start = rec.capture_started_ms or rec.started_ms
+            win_end = rec.capture_finished_ms or rec.finished_ms
+            if win_start and win_end and win_end > win_start:
+                capture_window = [win_start, win_end]
+                hw_rows = st.store.query_hardware(from_ms=win_start, to_ms=win_end)
+                hw_window = [
+                    {
+                        "ts_ms": r.timestamp_ms,
+                        "util": r.util_compute_pct,
+                        "power_w": r.power_w,
+                        "vram_gib": round((r.mem_used_bytes or 0) / 1024**3, 2),
+                        "gtt_gib": round((r.gtt_used_bytes or 0) / 1024**3, 2),
+                    }
+                    for r in hw_rows
+                    if r.kind == "gpu"
+                ]
         timeline["hardware_track"] = hw_window
+        timeline["capture_window_ms"] = capture_window
+        timeline["hardware_aligned"] = bool(hw_window and capture_window)
         return timeline
 
     @router.post("/api/profiles/import")
@@ -590,6 +643,7 @@ def build_router() -> APIRouter:
                 status_code=400, detail=f"Failed to parse Chrome trace: {exc}"
             ) from exc
 
+        art = make_artifact(dest, st.settings.imported_traces_dir)
         rec = ProfileRunRecord(
             profile_id=profile_id,
             instance_id="offline",
@@ -599,6 +653,8 @@ def build_router() -> APIRouter:
             finished_ms=int(time.time() * 1000),
             prompt_preview=label or orig_name,
             trace_files=[str(dest)],
+            artifacts=[art],
+            primary_artifact_id=art.artifact_id,
             analysis=report,
         )
         st.store.save_profile_run(rec)
@@ -607,13 +663,34 @@ def build_router() -> APIRouter:
     @router.post("/api/profiles/diff")
     async def diff_profiles(body: TraceDiffBody, request: Request) -> dict[str, Any]:
         st = _state(request)
+        if body.baseline_profile_id == body.candidate_profile_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Baseline and candidate must be two different profile runs.",
+            )
         base = st.store.get_profile_run(body.baseline_profile_id)
         cand = st.store.get_profile_run(body.candidate_profile_id)
         if base is None or base.analysis is None:
             raise HTTPException(status_code=404, detail="Baseline profile analysis not found")
         if cand is None or cand.analysis is None:
             raise HTTPException(status_code=404, detail="Candidate profile analysis not found")
-        return diff_trace_reports(base.analysis, cand.analysis, top_n=body.top_n)
+        base_e2e = (
+            base.request_metrics.e2e_ms
+            if base.request_metrics and base.request_metrics.e2e_ms > 0
+            else None
+        )
+        cand_e2e = (
+            cand.request_metrics.e2e_ms
+            if cand.request_metrics and cand.request_metrics.e2e_ms > 0
+            else None
+        )
+        return diff_trace_reports(
+            base.analysis,
+            cand.analysis,
+            top_n=body.top_n,
+            baseline_e2e_ms=base_e2e,
+            candidate_e2e_ms=cand_e2e,
+        )
 
     # -- OTLP Trace Receiver & Query --
 

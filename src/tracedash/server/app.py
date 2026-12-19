@@ -64,20 +64,29 @@ class TraceDashState:
         now_ms = int(time.time() * 1000)
         alerts: list[AlertItem] = []
         for hw in self.store.latest_hardware():
-            if hw.kind == "host" and (hw.swap_used_bytes or 0) > 256 * 1024**2:
-                swap_gib = (hw.swap_used_bytes or 0) / 1024**3
-                alerts.append(
-                    AlertItem(
-                        level="warning",
-                        code="SWAP_PRESSURE",
-                        source=hw.device_id,
-                        message=(
-                            f"Host swap usage elevated ({swap_gib:.2f} GiB); "
-                            "unified memory may be oversubscribed."
-                        ),
-                        timestamp_ms=now_ms,
+            if hw.kind == "host":
+                ram_avail = hw.extra.get("ram_available_bytes")
+                ram_tot = hw.mem_total_bytes or 0
+                low_avail = ram_avail is not None and ram_tot > 0 and (ram_avail / ram_tot) < 0.12
+                active_swap_out = (hw.extra.get("swap_out_delta_bytes") or 0) > 0
+                psi_high = (hw.extra.get("psi_some_avg10") or 0.0) >= 5.0
+                if (hw.swap_used_bytes or 0) > 256 * 1024**2 and (
+                    low_avail or active_swap_out or psi_high
+                ):
+                    swap_gib = (hw.swap_used_bytes or 0) / 1024**3
+                    avail_gib = (ram_avail or 0) / 1024**3
+                    alerts.append(
+                        AlertItem(
+                            level="warning",
+                            code="SWAP_PRESSURE",
+                            source=hw.device_id,
+                            message=(
+                                f"Active memory pressure: swap {swap_gib:.2f} GiB, "
+                                f"MemAvailable {avail_gib:.1f} GiB."
+                            ),
+                            timestamp_ms=now_ms,
+                        )
                     )
-                )
             if hw.temp_c is not None and hw.temp_c >= 90.0:
                 alerts.append(
                     AlertItem(

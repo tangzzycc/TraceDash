@@ -292,19 +292,23 @@ def build_trace_timeline(
     minimap_pct = [round(min(100.0, 100.0 * val / bin_us), 1) for val in minimap]
 
     if all_gpu_intervals:
+        raw_gaps: list[tuple[float, float]] = []
         for idx in range(1, len(merged)):
             g_start = merged[idx - 1][1]
             g_end = merged[idx][0]
             g_dur = g_end - g_start
             if g_dur >= min_gap_us:
-                idle_gaps.append([round(g_start - origin_us, 2), round(g_dur, 2)])
+                raw_gaps.append((g_start - origin_us, g_dur))
+        raw_gaps.sort(key=lambda g: g[1], reverse=True)
+        idle_gaps = [[round(s, 2), round(d, 2)] for s, d in raw_gaps[:200]]
 
     return {
         "trace_file": trace_path.name,
+        "origin_us": round(origin_us, 2),
         "duration_us": round(duration_us, 2),
         "has_gpu_events": bool(all_gpu_intervals),
         "strings": strings,
         "tracks": tracks,
-        "idle_gaps": idle_gaps[:200],
+        "idle_gaps": idle_gaps,
         "minimap": minimap_pct,
     }

@@ -98,6 +98,7 @@ class OperatorStat(BaseModel):
     name: str
     count: int
     self_cpu_ms: float
+    inclusive_cpu_ms: float = 0.0
     gpu_ms: float
     pct_of_gpu_busy: float
     avg_gpu_us: float
@@ -105,6 +106,7 @@ class OperatorStat(BaseModel):
 
 
 class IdleGapStat(BaseModel):
+    gap_id: str = ""
     start_ms_rel: float
     duration_ms: float
     prev_kernel: str
@@ -114,11 +116,13 @@ class IdleGapStat(BaseModel):
 
 class TraceAnalysisReport(BaseModel):
     trace_file: str
+    origin_us: float = 0.0
     total_events: int
     gpu_event_count: int
     cpu_op_count: int
     sync_call_count: int
     trace_span_ms: float
+    gpu_span_ms: float = 0.0
     gpu_busy_union_ms: float
     gpu_idle_union_ms: float
     gpu_active_pct: float
@@ -127,8 +131,18 @@ class TraceAnalysisReport(BaseModel):
     density_buckets: list[float] = Field(default_factory=list)
     categories: list[KernelCategoryStat] = Field(default_factory=list)
     top_kernels: list[KernelStat] = Field(default_factory=list)
+    all_kernels: list[KernelStat] = Field(default_factory=list)
     top_operators: list[OperatorStat] = Field(default_factory=list)
     top_idle_gaps: list[IdleGapStat] = Field(default_factory=list)
+
+
+class ProfileArtifact(BaseModel):
+    artifact_id: str
+    label: str
+    rel_path: str
+    abs_path: str
+    size_bytes: int = 0
+    stage_hint: str = ""
 
 
 class RequestTimingSummary(BaseModel):
@@ -159,10 +173,14 @@ class ProfileRunRecord(BaseModel):
     mode: Literal["isolated", "live_window", "imported"] = "isolated"
     status: Literal["running", "analyzing", "completed", "failed"] = "running"
     started_ms: int
+    capture_started_ms: int | None = None
+    capture_finished_ms: int | None = None
     finished_ms: int | None = None
     prompt_preview: str = ""
     request_metrics: RequestTimingSummary | None = None
     trace_files: list[str] = Field(default_factory=list)
+    artifacts: list[ProfileArtifact] = Field(default_factory=list)
+    primary_artifact_id: str | None = None
     analysis: TraceAnalysisReport | None = None
     error_message: str | None = None
 

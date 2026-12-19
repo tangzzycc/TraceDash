@@ -16,6 +16,7 @@ from tracedash.core.models import (
     InstanceConfig,
     NormalizedMetrics,
     OtlpSpanRecord,
+    ProfileArtifact,
     ProfileRunRecord,
     RequestTimingSummary,
     TraceAnalysisReport,
@@ -40,6 +41,8 @@ CREATE TABLE IF NOT EXISTS metric_samples (
 );
 CREATE INDEX IF NOT EXISTS idx_metric_inst_key_ts
     ON metric_samples(instance_id, metric_key, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_metric_inst_ts
+    ON metric_samples(instance_id, ts_ms);
 
 CREATE TABLE IF NOT EXISTS hardware_samples (
     ts_ms INTEGER NOT NULL,
@@ -62,6 +65,8 @@ CREATE TABLE IF NOT EXISTS hardware_samples (
 );
 CREATE INDEX IF NOT EXISTS idx_hw_dev_ts
     ON hardware_samples(device_id, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_hw_ts
+    ON hardware_samples(ts_ms);
 
 CREATE TABLE IF NOT EXISTS profile_runs (
     profile_id TEXT PRIMARY KEY,
@@ -70,15 +75,21 @@ CREATE TABLE IF NOT EXISTS profile_runs (
     mode TEXT NOT NULL,
     status TEXT NOT NULL,
     started_ms INTEGER NOT NULL,
+    capture_started_ms INTEGER,
+    capture_finished_ms INTEGER,
     finished_ms INTEGER,
     prompt_preview TEXT NOT NULL DEFAULT '',
     request_metrics_json TEXT,
     trace_files_json TEXT NOT NULL DEFAULT '[]',
+    artifacts_json TEXT NOT NULL DEFAULT '[]',
+    primary_artifact_id TEXT,
     analysis_json TEXT,
     error_message TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_profiles_started
     ON profile_runs(started_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_profiles_inst_started
+    ON profile_runs(instance_id, started_ms DESC);
 
 CREATE TABLE IF NOT EXISTS otlp_spans (
     trace_id TEXT NOT NULL,
@@ -110,6 +121,7 @@ class TelemetryStore:
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.executescript(SCHEMA_SQL)
+        self._migrate_schema()
         self._conn.commit()
 
         self._hw_ring: dict[str, deque[AcceleratorSample]] = defaultdict(
@@ -120,6 +132,20 @@ class TelemetryStore:
         )
         self._pending_hw: list[tuple[Any, ...]] = []
         self._pending_metrics: list[tuple[Any, ...]] = []
+
+    def _migrate_schema(self) -> None:
+        existing = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(profile_runs)").fetchall()
+        }
+        additions = {
+            "capture_started_ms": "INTEGER",
+            "capture_finished_ms": "INTEGER",
+            "artifacts_json": "TEXT NOT NULL DEFAULT '[]'",
+            "primary_artifact_id": "TEXT",
+        }
+        for col, col_type in additions.items():
+            if col not in existing:
+                self._conn.execute(f"ALTER TABLE profile_runs ADD COLUMN {col} {col_type}")
 
     def close(self) -> None:
         with self._lock:
@@ -228,7 +254,6 @@ class TelemetryStore:
     ) -> list[AcceleratorSample]:
         to_val = to_ms if to_ms is not None else int(time.time() * 1000) + 1000
         with self._lock:
-            self.flush()
             if device_id:
                 rows = self._conn.execute(
                     """
@@ -247,7 +272,13 @@ class TelemetryStore:
                     """,
                     (from_ms, to_val),
                 ).fetchall()
-        return [
+            pending = [
+                r
+                for r in self._pending_hw
+                if from_ms <= r[0] <= to_val and (device_id is None or r[1] == device_id)
+            ]
+
+        out = [
             AcceleratorSample(
                 timestamp_ms=r["ts_ms"],
                 device_id=r["device_id"],
@@ -269,6 +300,35 @@ class TelemetryStore:
             )
             for r in rows
         ]
+        if pending:
+            seen = {(s.timestamp_ms, s.device_id) for s in out}
+            for r in pending:
+                if (r[0], r[1]) in seen:
+                    continue
+                seen.add((r[0], r[1]))
+                out.append(
+                    AcceleratorSample(
+                        timestamp_ms=r[0],
+                        device_id=r[1],
+                        vendor=r[2],
+                        kind=r[3],
+                        name=r[4],
+                        util_compute_pct=r[5],
+                        util_memory_pct=r[6],
+                        mem_used_bytes=r[7],
+                        mem_total_bytes=r[8],
+                        gtt_used_bytes=r[9],
+                        gtt_total_bytes=r[10],
+                        swap_used_bytes=r[11],
+                        power_w=r[12],
+                        temp_c=r[13],
+                        clock_mhz=r[14],
+                        mem_clock_mhz=r[15],
+                        extra=json.loads(r[16] or "{}"),
+                    )
+                )
+            out.sort(key=lambda s: s.timestamp_ms)
+        return out
 
     # -- Engine metrics --
 
@@ -293,8 +353,8 @@ class TelemetryStore:
         keys: list[str] | None = None,
     ) -> dict[str, list[tuple[int, float]]]:
         to_val = to_ms if to_ms is not None else int(time.time() * 1000) + 1000
+        key_set = set(keys) if keys else None
         with self._lock:
-            self.flush()
             if keys:
                 placeholders = ",".join("?" for _ in keys)
                 rows = self._conn.execute(
@@ -315,9 +375,27 @@ class TelemetryStore:
                     """,
                     (instance_id, from_ms, to_val),
                 ).fetchall()
+            pending = [
+                r
+                for r in self._pending_metrics
+                if r[1] == instance_id
+                and from_ms <= r[0] <= to_val
+                and (key_set is None or r[2] in key_set)
+            ]
         series: dict[str, list[tuple[int, float]]] = defaultdict(list)
+        seen: set[tuple[str, int]] = set()
         for r in rows:
-            series[r["metric_key"]].append((r["ts_ms"], float(r["value"])))
+            k = r["metric_key"]
+            ts = r["ts_ms"]
+            series[k].append((ts, float(r["value"])))
+            seen.add((k, ts))
+        for ts, _, k, val in pending:
+            if (k, ts) not in seen:
+                series[k].append((ts, float(val)))
+                seen.add((k, ts))
+        if pending:
+            for pts in series.values():
+                pts.sort(key=lambda p: p[0])
         return dict(series)
 
     # -- Profile runs --
@@ -328,14 +406,19 @@ class TelemetryStore:
                 """
                 INSERT INTO profile_runs (
                     profile_id, instance_id, request_id, mode, status, started_ms,
-                    finished_ms, prompt_preview, request_metrics_json, trace_files_json,
-                    analysis_json, error_message
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    capture_started_ms, capture_finished_ms, finished_ms, prompt_preview,
+                    request_metrics_json, trace_files_json, artifacts_json,
+                    primary_artifact_id, analysis_json, error_message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(profile_id) DO UPDATE SET
                     status = excluded.status,
+                    capture_started_ms = excluded.capture_started_ms,
+                    capture_finished_ms = excluded.capture_finished_ms,
                     finished_ms = excluded.finished_ms,
                     request_metrics_json = excluded.request_metrics_json,
                     trace_files_json = excluded.trace_files_json,
+                    artifacts_json = excluded.artifacts_json,
+                    primary_artifact_id = excluded.primary_artifact_id,
                     analysis_json = excluded.analysis_json,
                     error_message = excluded.error_message
                 """,
@@ -346,10 +429,14 @@ class TelemetryStore:
                     rec.mode,
                     rec.status,
                     rec.started_ms,
+                    rec.capture_started_ms,
+                    rec.capture_finished_ms,
                     rec.finished_ms,
                     rec.prompt_preview,
                     rec.request_metrics.model_dump_json() if rec.request_metrics else None,
                     json.dumps(rec.trace_files),
+                    json.dumps([a.model_dump() for a in rec.artifacts]),
+                    rec.primary_artifact_id,
                     rec.analysis.model_dump_json() if rec.analysis else None,
                     rec.error_message,
                 ),
@@ -369,15 +456,32 @@ class TelemetryStore:
             ).fetchone()
         return self._row_to_profile(row) if row is not None else None
 
-    def list_profile_runs(self, limit: int = 50) -> list[ProfileRunRecord]:
+    def list_profile_runs(
+        self,
+        limit: int = 50,
+        *,
+        instance_id: str | None = None,
+    ) -> list[ProfileRunRecord]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM profile_runs ORDER BY started_ms DESC LIMIT ?", (limit,)
-            ).fetchall()
+            if instance_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM profile_runs WHERE instance_id = ? "
+                    "ORDER BY started_ms DESC LIMIT ?",
+                    (instance_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM profile_runs ORDER BY started_ms DESC LIMIT ?", (limit,)
+                ).fetchall()
         return [self._row_to_profile(r) for r in rows]
 
     @staticmethod
     def _row_to_profile(row: sqlite3.Row) -> ProfileRunRecord:
+        keys = set(row.keys())
+        raw_artifacts = (
+            json.loads(row["artifacts_json"] or "[]") if "artifacts_json" in keys else []
+        )
+        artifacts = [ProfileArtifact.model_validate(a) for a in raw_artifacts]
         return ProfileRunRecord(
             profile_id=row["profile_id"],
             instance_id=row["instance_id"],
@@ -385,6 +489,10 @@ class TelemetryStore:
             mode=row["mode"],
             status=row["status"],
             started_ms=row["started_ms"],
+            capture_started_ms=row["capture_started_ms"] if "capture_started_ms" in keys else None,
+            capture_finished_ms=(
+                row["capture_finished_ms"] if "capture_finished_ms" in keys else None
+            ),
             finished_ms=row["finished_ms"],
             prompt_preview=row["prompt_preview"],
             request_metrics=(
@@ -393,6 +501,10 @@ class TelemetryStore:
                 else None
             ),
             trace_files=json.loads(row["trace_files_json"] or "[]"),
+            artifacts=artifacts,
+            primary_artifact_id=(
+                row["primary_artifact_id"] if "primary_artifact_id" in keys else None
+            ),
             analysis=(
                 TraceAnalysisReport.model_validate_json(row["analysis_json"])
                 if row["analysis_json"]
@@ -517,6 +629,7 @@ class TelemetryStore:
         cutoff_ms = (now_ms or int(time.time() * 1000)) - self.retention_hours * 3600 * 1000
         cutoff_ns = cutoff_ms * 1_000_000
         with self._lock:
+            self.flush()
             self._conn.execute("DELETE FROM metric_samples WHERE ts_ms < ?", (cutoff_ms,))
             self._conn.execute("DELETE FROM hardware_samples WHERE ts_ms < ?", (cutoff_ms,))
             self._conn.execute("DELETE FROM otlp_spans WHERE end_ns < ?", (cutoff_ns,))

@@ -100,8 +100,10 @@ def test_analyze_rocm_hip_trace_and_ab_diff(tmp_path: Path) -> None:
     base_path = _write_trace(tmp_path / "base.pt.trace.json.gz", base_events)
     rep_a = analyze_chrome_trace(base_path, min_gap_us=500.0)
 
-    # Span = 9100 - 1100 = 8000 us = 8.0 ms; busy union = 1000 + 4000 = 5000 us = 5.0 ms.
-    assert rep_a.trace_span_ms == 8.0
+    # Unified origin=1000us (CPU start), total span=8.1ms, GPU span=8.0ms, busy union=5.0ms.
+    assert rep_a.origin_us == 1000.0
+    assert rep_a.gpu_span_ms == 8.0
+    assert rep_a.trace_span_ms == 8.1
     assert rep_a.gpu_busy_union_ms == 5.0
     assert rep_a.gpu_idle_union_ms == 3.0
     assert rep_a.gpu_active_pct == 62.5
@@ -111,6 +113,7 @@ def test_analyze_rocm_hip_trace_and_ab_diff(tmp_path: Path) -> None:
     assert len(rep_a.top_idle_gaps) == 1
     gap = rep_a.top_idle_gaps[0]
     assert gap.duration_ms == 3.0
+    assert gap.start_ms_rel == 1.1  # 2100 - 1000 = 1100 us
     assert any("hipStreamSynchronize" in c for c in gap.cpu_context)
 
     op_map = {op.name: op for op in rep_a.top_operators}
