@@ -3,6 +3,7 @@ import { escapeHtml, fmtGiB } from "./charts.js";
 import { applyTheme, cycleTheme, getLang, getTheme, localizeAlert, t, toggleLang } from "./i18n.js";
 import { mountGuideView } from "./views/guide.js";
 import { mountHardwareView } from "./views/hardware.js";
+import { mountKernelGuideView } from "./views/kernel_guide.js";
 import { mountKernelLab } from "./views/kernel_lab.js";
 import { mountOmniOverview } from "./views/omni_overview.js";
 import { mountOmniProfiler } from "./views/omni_profiler.js";
@@ -220,6 +221,11 @@ async function navigate(viewName, viewOpts = {}) {
     if (window.location.hash !== targetHash) {
       history.replaceState(null, "", targetHash);
     }
+  } else if (viewName === "kernel_guide") {
+    state.workspace = "kernel_lab";
+    if (window.location.hash !== "#kernel-lab/guide") {
+      history.replaceState(null, "", "#kernel-lab/guide");
+    }
   } else if (viewName !== "hardware") {
     state.workspace = "serving";
     if (window.location.hash.startsWith("#kernel-lab")) {
@@ -249,6 +255,8 @@ async function navigate(viewName, viewOpts = {}) {
     state.activeViewHandle = await mountHardwareView(viewContainer, ctx);
   } else if (viewName === "kernel_lab") {
     state.activeViewHandle = await mountKernelLab(viewContainer, ctx);
+  } else if (viewName === "kernel_guide") {
+    state.activeViewHandle = await mountKernelGuideView(viewContainer, ctx);
   } else if (viewName === "trace_lab") {
     state.activeViewHandle = await mountTraceLab(viewContainer, ctx);
   } else if (viewName === "vllm_overview") {
@@ -407,7 +415,10 @@ async function boot() {
   }
 
   const hash = window.location.hash || "";
-  if (hash.startsWith("#kernel-lab") || defaultWs === "kernel_lab") {
+  if (hash === "#kernel-lab/guide") {
+    state.workspace = "kernel_lab";
+    await navigate("kernel_guide");
+  } else if (hash.startsWith("#kernel-lab") || defaultWs === "kernel_lab") {
     state.workspace = "kernel_lab";
     state.klPage = hash.includes("/diff") ? "diff" : "inspect";
     await navigate("kernel_lab", { klPage: state.klPage });

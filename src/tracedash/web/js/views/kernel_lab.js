@@ -334,7 +334,10 @@ export async function mountKernelLab(container, ctx) {
     glossaryEl.innerHTML = `
       <div class="card-header">
         <strong>${escapeHtml(t("kl_glossary_title"))}</strong>
-        <button class="btn btn-secondary btn-xs" id="kl-close-glossary">&times;</button>
+        <div class="row-gap">
+          <button class="btn btn-primary btn-xs" id="kl-open-full-guide">${isZh() ? "打开完整使用指南与排障表 →" : "Open Full Guide & Triage Matrix →"}</button>
+          <button class="btn btn-secondary btn-xs" id="kl-close-glossary">&times;</button>
+        </div>
       </div>
       <div class="kl-glossary-grid">
         ${items
@@ -345,6 +348,10 @@ export async function mountKernelLab(container, ctx) {
           .join("")}
       </div>
     `;
+    glossaryEl.querySelector("#kl-open-full-guide")?.addEventListener("click", () => {
+      draft.glossaryOpen = false;
+      ctx.navigate("kernel_guide");
+    });
     glossaryEl.querySelector("#kl-close-glossary")?.addEventListener("click", () => {
       draft.glossaryOpen = false;
       renderGlossaryDrawer();
