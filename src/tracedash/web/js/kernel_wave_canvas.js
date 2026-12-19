@@ -85,19 +85,19 @@ export class KernelWaveCanvas {
   constructor(container, waveData, isaMap, opts = {}) {
     this.container = container;
     this.waveData = waveData;
+    this.globalView = opts.globalView || null;
     this.isaMap = isaMap || new Map(); // line -> { inst, mnemonic, kind, source_ref, latency, nonhidden_latency, stall }
     this.onSelectToken = opts.onSelectToken || null;
-    this.mode = opts.mode || "cu"; // "cu" | "util"
+    this.onModeChange = opts.onModeChange || null;
+    this.mode = opts.mode || "cu"; // "cu" | "util" | "global"
 
     this.labelW = 168;
     this.rulerH = 28;
     this.cuRowH = 38;
     this.utilRowH = 28;
+    this.globalRowH = 22;
 
-    this.clockMin = Math.max(0, Number(waveData.clock_min || 0));
-    this.clockMax = Math.max(this.clockMin + 10, Number(waveData.clock_max || 100));
-    this.viewStart = this.clockMin;
-    this.viewEnd = this.clockMax;
+    this._syncBounds();
     this.viewHistory = [];
 
     this.highlightedLine = null;
@@ -139,11 +139,19 @@ export class KernelWaveCanvas {
       })
       .join("");
 
+    const hasGlobal = Boolean(this.globalView?.lanes?.length);
+    const tailBadge =
+      hasGlobal && this.mode === "global"
+        ? `<span class="badge ${this.globalView.tail_pct >= 20 ? "badge-amber" : "badge-green"}" title="50% CU 完成后的尾波占比">Tail ${this.globalView.tail_pct}% · ${this.globalView.cu_count} CUs</span>`
+        : "";
+
     this.container.innerHTML = `
       <div class="kw-bar">
         <div class="kw-mode-group">
           <button class="btn btn-xs ${this.mode === "cu" ? "btn-primary" : "btn-secondary"}" data-kw-mode="cu">Compute Unit (SIMD-Slot)</button>
           <button class="btn btn-xs ${this.mode === "util" ? "btn-primary" : "btn-secondary"}" data-kw-mode="util">Pipe Utilization (管线气泡)</button>
+          ${hasGlobal ? `<button class="btn btn-xs ${this.mode === "global" ? "btn-primary" : "btn-secondary"}" data-kw-mode="global">Global View (全局跨 SE/CU)</button>` : ""}
+          <span class="kw-tail-slot">${tailBadge}</span>
         </div>
         <div class="kw-legend">
           ${legendHtml}
@@ -192,13 +200,27 @@ export class KernelWaveCanvas {
     this._stallPattern = this.ctx.createPattern(p, "repeat");
   }
 
+  _syncBounds() {
+    if (this.mode === "global" && this.globalView?.lanes?.length) {
+      this.clockMin = Math.max(0, Number(this.globalView.clock_min || 0));
+      this.clockMax = Math.max(this.clockMin + 10, Number(this.globalView.clock_max || 100));
+    } else {
+      this.clockMin = Math.max(0, Number(this.waveData.clock_min || 0));
+      this.clockMax = Math.max(this.clockMin + 10, Number(this.waveData.clock_max || 100));
+    }
+    this.viewStart = this.clockMin;
+    this.viewEnd = this.clockMax;
+  }
+
   _rows() {
+    if (this.mode === "global") return this.globalView?.lanes || [];
     return this.mode === "util"
       ? this.waveData.util_lanes || []
       : this.waveData.lanes || [];
   }
 
   _rowHeight() {
+    if (this.mode === "global") return this.globalRowH;
     return this.mode === "util" ? this.utilRowH : this.cuRowH;
   }
 
@@ -266,13 +288,28 @@ export class KernelWaveCanvas {
   }
 
   setMode(mode) {
-    if (mode !== "cu" && mode !== "util") return;
+    if (mode !== "cu" && mode !== "util" && mode !== "global") return;
+    const prevWasGlobal = this.mode === "global";
+    const nextIsGlobal = mode === "global";
     this.mode = mode;
+    if (prevWasGlobal !== nextIsGlobal) {
+      this._syncBounds();
+      this.viewHistory = [];
+      if (this.btnBack) this.btnBack.disabled = true;
+    }
     this.container.querySelectorAll("[data-kw-mode]").forEach((b) => {
       const active = b.dataset.kwMode === mode;
       b.classList.toggle("btn-primary", active);
       b.classList.toggle("btn-secondary", !active);
     });
+    const tailSlot = this.container.querySelector(".kw-tail-slot");
+    if (tailSlot) {
+      tailSlot.innerHTML =
+        nextIsGlobal && this.globalView
+          ? `<span class="badge ${this.globalView.tail_pct >= 20 ? "badge-amber" : "badge-green"}" title="50% CU 完成后的尾波占比">Tail ${this.globalView.tail_pct}% · ${this.globalView.cu_count} CUs</span>`
+          : "";
+    }
+    if (this.onModeChange) this.onModeChange(mode);
     this._resize();
   }
 
@@ -310,7 +347,30 @@ export class KernelWaveCanvas {
     if (rowIdx < 0 || rowIdx >= rows.length) return null;
     const row = rows[rowIdx];
     const clk = this._xToClock(x);
-    const tol = Math.max(1, (this.viewEnd - this.viewStart) / Math.max(1, this.width - this.labelW) * 3);
+    const tol = Math.max(1, ((this.viewEnd - this.viewStart) / Math.max(1, this.width - this.labelW)) * 3);
+
+    if (this.mode === "global") {
+      const wlist = row.waves || [];
+      for (let i = 0; i < wlist.length; i++) {
+        const [wb, we, simd, wid, kid] = wlist[i];
+        if (clk >= wb - tol && clk <= we + tol) {
+          return {
+            isGlobal: true,
+            rowLabel: row.label,
+            se: row.se,
+            cu: row.cu,
+            simd,
+            wid,
+            kid,
+            clock: wb,
+            end: we,
+            cycles: Math.max(1, we - wb),
+          };
+        }
+      }
+      return null;
+    }
+
     const toks = row.tokens || [];
     // Binary search for token near clk
     let lo = 0;
@@ -458,7 +518,7 @@ export class KernelWaveCanvas {
         if (!this.dragMoved) {
           const rect = this.canvas.getBoundingClientRect();
           const hit = this._hitTest(e.clientX - rect.left, e.clientY - rect.top);
-          if (hit) {
+          if (hit && !hit.isGlobal) {
             this.selectedToken = hit;
             this.highlightedLine = hit.line;
             this._schedule();
@@ -522,6 +582,18 @@ export class KernelWaveCanvas {
   _renderTooltip(hit, x, y) {
     if (!hit) {
       this.tooltipEl.style.display = "none";
+      return;
+    }
+    if (hit.isGlobal) {
+      this.tooltipEl.innerHTML = `
+        <div class="tl-tt-name">${hit.rowLabel} · SIMD${hit.simd} · W${hit.wid}</div>
+        <div class="tl-tt-row"><span class="muted">Window</span><span>${hit.clock.toLocaleString()} → ${hit.end.toLocaleString()} cyc</span></div>
+        <div class="tl-tt-row"><span class="muted">Duration</span><strong>${hit.cycles.toLocaleString()} cyc</strong></div>
+        <div class="tl-tt-row"><span class="muted">Kernel ID</span><span>#${hit.kid}</span></div>
+      `;
+      this.tooltipEl.style.display = "block";
+      this.tooltipEl.style.left = `${Math.min(this.width - 310, Math.max(8, x + 14))}px`;
+      this.tooltipEl.style.top = `${Math.min(this.height - 110, Math.max(8, y + 12))}px`;
       return;
     }
     const isa = this.isaMap.get(hit.line);
@@ -590,7 +662,11 @@ export class KernelWaveCanvas {
     // Left header label
     ctx.fillStyle = th.muted;
     ctx.fillText(
-      this.mode === "cu" ? `CU${this.waveData.cu ?? "?"} · Waves` : "Hardware Pipes",
+      this.mode === "global"
+        ? `Global (${rows.length} CUs)`
+        : this.mode === "cu"
+          ? `CU${this.waveData.cu ?? "?"} · Waves`
+          : "Hardware Pipes",
       10,
       this.rulerH / 2
     );
@@ -610,6 +686,31 @@ export class KernelWaveCanvas {
       if (rIdx % 2 === 1) {
         ctx.fillStyle = "rgba(148,163,184,0.03)";
         ctx.fillRect(this.labelW, y, plotW, rowH);
+      }
+
+      // Global View: render all waves per CU split across 4 SIMD sub-tracks
+      if (this.mode === "global") {
+        const simdColors = ["#38bdf8", "#34d399", "#fbbf24", "#a78bfa"];
+        const wlist = row.waves || [];
+        const subH = Math.max(3, Math.floor((rowH - 4) / 4));
+        for (let i = 0; i < wlist.length; i++) {
+          const [wb, we, simd] = wlist[i];
+          if (we < this.viewStart) continue;
+          if (wb > this.viewEnd) break;
+          const x0 = Math.max(this.labelW, this._clockToX(wb));
+          const x1 = Math.min(w, this._clockToX(Math.max(wb + 1, we)));
+          const bw = Math.max(1.5, x1 - x0);
+          const sy = y + 2 + (simd % 4) * subH;
+          ctx.fillStyle = simdColors[simd % simdColors.length];
+          ctx.fillRect(x0, sy, bw, Math.max(2, subH - 1));
+        }
+        ctx.strokeStyle = th.divider;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(this.labelW, y + rowH + 0.5);
+        ctx.lineTo(w, y + rowH + 0.5);
+        ctx.stroke();
+        return;
       }
 
       // Wave active window backdrop in CU mode

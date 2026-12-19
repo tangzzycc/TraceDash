@@ -904,3 +904,252 @@ def build_microarch_diagnoses(
             )
 
     return notes
+
+
+# ---------------------------------------------------------------------------
+# Hardware Occupancy Limiter & Single-Kernel A/B Microarch Diff
+# ---------------------------------------------------------------------------
+
+
+def compute_occupancy_limits(
+    gfxip: int,
+    kernel_meta: dict[str, Any],
+) -> dict[str, Any]:
+    """Estimate theoretical waves/SIMD occupancy ceiling and primary hardware limiter."""
+    if gfxip in (10, 11, 12):
+        arch_family = f"RDNA (gfx{gfxip})"
+        wave_size = 32
+        max_waves_simd = 16
+        vgpr_file_per_simd = 1536
+        vgpr_granularity = 24
+        lds_per_wgp = 65536
+        simds_per_wgp = 4
+    elif gfxip == 9:
+        arch_family = "CDNA (gfx9)"
+        wave_size = 64
+        max_waves_simd = 8
+        vgpr_file_per_simd = 512
+        vgpr_granularity = 8
+        lds_per_wgp = 65536
+        simds_per_wgp = 4
+    else:
+        arch_family = f"gfx{gfxip}" if gfxip else "Unknown"
+        wave_size = 32
+        max_waves_simd = 16
+        vgpr_file_per_simd = 1536
+        vgpr_granularity = 24
+        lds_per_wgp = 65536
+        simds_per_wgp = 4
+
+    vgprs = int(kernel_meta.get("vgpr_count") or 0)
+    sgprs = int(kernel_meta.get("sgpr_count") or 0)
+    lds_bytes = int(kernel_meta.get("lds_size") or 0)
+    wg = kernel_meta.get("workgroup") or []
+    wg_threads = (
+        max(1, int(wg[0]) * max(1, int(wg[1])) * max(1, int(wg[2])))
+        if len(wg) == 3 and wg[0]
+        else 0
+    )
+
+    if vgprs > 0:
+        vgpr_aligned = max(
+            vgpr_granularity,
+            ((vgprs + vgpr_granularity - 1) // vgpr_granularity) * vgpr_granularity,
+        )
+        vgpr_limit = max(1, min(max_waves_simd, vgpr_file_per_simd // vgpr_aligned))
+    else:
+        vgpr_limit = max_waves_simd
+
+    if lds_bytes > 0:
+        wg_waves = max(1, (wg_threads + wave_size - 1) // wave_size) if wg_threads else 4
+        max_wgs_wgp = max(1, lds_per_wgp // lds_bytes)
+        lds_limit = max(1, min(max_waves_simd, (max_wgs_wgp * wg_waves) // simds_per_wgp or 1))
+    else:
+        lds_limit = max_waves_simd
+
+    if wg_threads > 0:
+        wg_waves = max(1, (wg_threads + wave_size - 1) // wave_size)
+        wg_limit = max(1, min(max_waves_simd, (32 * wg_waves) // simds_per_wgp))
+    else:
+        wg_limit = max_waves_simd
+
+    effective = min(max_waves_simd, vgpr_limit, lds_limit, wg_limit)
+    limiting = "Max HW"
+    if effective < max_waves_simd:
+        if vgpr_limit <= lds_limit and vgpr_limit <= wg_limit:
+            limiting = "VGPR"
+        elif lds_limit <= wg_limit:
+            limiting = "LDS"
+        else:
+            limiting = "Workgroup"
+
+    return {
+        "arch_family": arch_family,
+        "wave_size": wave_size,
+        "max_waves_per_simd": max_waves_simd,
+        "vgpr_count": vgprs or None,
+        "sgpr_count": sgprs or None,
+        "lds_bytes": lds_bytes,
+        "workgroup_threads": wg_threads or None,
+        "vgpr_limit": vgpr_limit,
+        "lds_limit": lds_limit,
+        "wg_limit": wg_limit,
+        "effective_waves_per_simd": effective,
+        "theoretical_occupancy_pct": round((effective / max_waves_simd) * 100.0, 1),
+        "limiting_factor": limiting,
+    }
+
+
+def diff_kernel_overviews(
+    base: dict[str, Any],
+    cand: dict[str, Any],
+    *,
+    base_label: str = "Baseline (A)",
+    cand_label: str = "Candidate (B)",
+) -> dict[str, Any]:
+    """Compute microarchitectural A vs B diff between two single-kernel ATT overviews."""
+    bs = base["summary"]
+    cs = cand["summary"]
+    bmeta = base.get("kernel_meta") or {}
+    cmeta = cand.get("kernel_meta") or {}
+
+    def _speedup(a: float | int | None, b: float | int | None) -> float | None:
+        if a and b and a > 0 and b > 0:
+            return round(float(a) / float(b), 3)
+        return None
+
+    nonhidden_speedup = _speedup(bs["total_nonhidden"], cs["total_nonhidden"])
+    total_speedup = _speedup(bs["total_cycles"], cs["total_cycles"])
+    span_speedup = _speedup(bs["cycle_span"], cs["cycle_span"])
+    duration_speedup = _speedup(bmeta.get("duration_ns"), cmeta.get("duration_ns"))
+
+    all_pipes = sorted(
+        set((bs.get("pipe_breakdown") or {}).keys())
+        | set((cs.get("pipe_breakdown") or {}).keys())
+    )
+    pipe_diffs: list[dict[str, Any]] = []
+    for p in all_pipes:
+        bp = (bs.get("pipe_breakdown") or {}).get(p) or {}
+        cp = (cs.get("pipe_breakdown") or {}).get(p) or {}
+        b_nh = int(bp.get("nonhidden", 0))
+        c_nh = int(cp.get("nonhidden", 0))
+        b_tot = int(bp.get("latency", 0))
+        c_tot = int(cp.get("latency", 0))
+        b_st = int(bp.get("stall", 0))
+        c_st = int(cp.get("stall", 0))
+        pipe_diffs.append(
+            {
+                "pipe": p,
+                "base_nonhidden": b_nh,
+                "cand_nonhidden": c_nh,
+                "delta_nonhidden": c_nh - b_nh,
+                "base_total": b_tot,
+                "cand_total": c_tot,
+                "delta_total": c_tot - b_tot,
+                "base_stall": b_st,
+                "cand_stall": c_st,
+                "delta_stall": c_st - b_st,
+            }
+        )
+    pipe_diffs.sort(key=lambda x: abs(x["delta_nonhidden"]), reverse=True)
+
+    def _agg_mnemonics(ov: dict[str, Any]) -> dict[str, dict[str, int]]:
+        agg: dict[str, dict[str, int]] = defaultdict(
+            lambda: {"hits": 0, "total": 0, "nonhidden": 0, "stall": 0}
+        )
+        for r in ov.get("isa_lines") or []:
+            if r.get("hitcount", 0) <= 0:
+                continue
+            m = r.get("mnemonic") or "other"
+            agg[m]["hits"] += int(r["hitcount"])
+            agg[m]["total"] += int(r["latency"])
+            agg[m]["nonhidden"] += int(r["nonhidden_latency"])
+            agg[m]["stall"] += int(r["stall"])
+        return agg
+
+    bm = _agg_mnemonics(base)
+    cm = _agg_mnemonics(cand)
+    mnemonic_diffs: list[dict[str, Any]] = []
+    for op in set(bm) | set(cm):
+        b = bm.get(op, {"hits": 0, "total": 0, "nonhidden": 0, "stall": 0})
+        c = cm.get(op, {"hits": 0, "total": 0, "nonhidden": 0, "stall": 0})
+        mnemonic_diffs.append(
+            {
+                "mnemonic": op,
+                "base_hits": b["hits"],
+                "cand_hits": c["hits"],
+                "base_nonhidden": b["nonhidden"],
+                "cand_nonhidden": c["nonhidden"],
+                "delta_nonhidden": c["nonhidden"] - b["nonhidden"],
+                "delta_stall": c["stall"] - b["stall"],
+            }
+        )
+    mnemonic_diffs.sort(key=lambda x: abs(x["delta_nonhidden"]), reverse=True)
+
+    b_pmc = (base.get("pmc") or {}).get("raw") or {}
+    c_pmc = (cand.get("pmc") or {}).get("raw") or {}
+    pmc_diffs: list[dict[str, Any]] = []
+    for k in sorted(set(b_pmc) | set(c_pmc)):
+        bv = float(b_pmc.get(k, 0.0))
+        cv = float(c_pmc.get(k, 0.0))
+        pmc_diffs.append({"counter": k, "base": bv, "cand": cv, "delta": cv - bv})
+
+    md_lines = [
+        f"### Single-Kernel Microarch Diff: `{base_label}` vs `{cand_label}`",
+        "",
+        "| Metric | Baseline (A) | Candidate (B) | Delta / Speedup |",
+        "|---|---:|---:|---:|",
+        f"| Nonhidden Cycles | {bs['total_nonhidden']:,} | {cs['total_nonhidden']:,} "
+        f"| {nonhidden_speedup or '—'}x |",
+        f"| Total Cycles | {bs['total_cycles']:,} | {cs['total_cycles']:,} "
+        f"| {total_speedup or '—'}x |",
+        f"| Hidden Latency % | {bs['hidden_pct']}% | {cs['hidden_pct']}% "
+        f"| {cs['hidden_pct'] - bs['hidden_pct']:+.1f} pp |",
+        f"| Stall % | {bs['stall_pct']}% | {cs['stall_pct']}% "
+        f"| {cs['stall_pct'] - bs['stall_pct']:+.1f} pp |",
+        f"| VGPR / LDS (B) | {bmeta.get('vgpr_count') or '—'} / {bmeta.get('lds_size') or 0} "
+        f"| {cmeta.get('vgpr_count') or '—'} / {cmeta.get('lds_size') or 0} | — |",
+        f"| Peak Waves | {bs['peak_waves']} | {cs['peak_waves']} "
+        f"| {cs['peak_waves'] - bs['peak_waves']:+d} |",
+        "",
+        "| Pipe | Base Nonhidden | Cand Nonhidden | Delta |",
+        "|---|---:|---:|---:|",
+    ]
+    for pd in pipe_diffs[:8]:
+        md_lines.append(
+            f"| {pd['pipe'].upper()} | {pd['base_nonhidden']:,} | "
+            f"{pd['cand_nonhidden']:,} | {pd['delta_nonhidden']:+,} |"
+        )
+
+    return {
+        "base_label": base_label,
+        "cand_label": cand_label,
+        "base_kernel": base["short_name"],
+        "cand_kernel": cand["short_name"],
+        "nonhidden_speedup": nonhidden_speedup,
+        "total_speedup": total_speedup,
+        "span_speedup": span_speedup,
+        "duration_speedup": duration_speedup,
+        "metrics": {
+            "base_nonhidden": bs["total_nonhidden"],
+            "cand_nonhidden": cs["total_nonhidden"],
+            "base_total": bs["total_cycles"],
+            "cand_total": cs["total_cycles"],
+            "base_hidden_pct": bs["hidden_pct"],
+            "cand_hidden_pct": cs["hidden_pct"],
+            "base_stall_pct": bs["stall_pct"],
+            "cand_stall_pct": cs["stall_pct"],
+            "base_peak_waves": bs["peak_waves"],
+            "cand_peak_waves": cs["peak_waves"],
+            "base_vgpr": bmeta.get("vgpr_count"),
+            "cand_vgpr": cmeta.get("vgpr_count"),
+            "base_lds": bmeta.get("lds_size"),
+            "cand_lds": cmeta.get("lds_size"),
+            "base_duration_ns": bmeta.get("duration_ns"),
+            "cand_duration_ns": cmeta.get("duration_ns"),
+        },
+        "pipe_diffs": pipe_diffs,
+        "mnemonic_diffs": mnemonic_diffs[:20],
+        "pmc_diffs": pmc_diffs,
+        "markdown": "\n".join(md_lines),
+    }

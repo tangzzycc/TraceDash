@@ -26,6 +26,8 @@ class Settings:
     ring_capacity: int = 600
     max_trace_storage_bytes: int = 5 * 1024**3
     auth_token: str | None = None
+    default_workspace: str = "auto"  # "auto" | "serving" | "kernel_lab"
+    initial_att_dirs: list[str] = field(default_factory=list)
     initial_instances: list[InitialInstanceSpec] = field(default_factory=list)
 
     @property

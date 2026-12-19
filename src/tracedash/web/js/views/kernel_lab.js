@@ -58,6 +58,141 @@ const KIND_BAR_COLORS = {
 };
 
 const LAST_SCAN_KEY = "tracedash_kl_last_dir";
+const DERIVED_FORMULAS_KEY = "tracedash_kl_derived_formulas";
+const DEFAULT_DERIVED_FORMULAS = `VALU_per_wave := SQ_INSTS_VALU / max(SQ_WAVES, 1)
+LDS_per_wave := SQ_INSTS_LDS / max(SQ_WAVES, 1)
+SALU_per_wave := SQ_INSTS_SALU / max(SQ_WAVES, 1)
+LDS_to_VALU_pct := 100 * SQ_INSTS_LDS / max(SQ_INSTS_VALU, 1)`;
+
+/** Safe arithmetic evaluator for RCV-style derived counter expressions (no eval/Function). */
+function evalDerivedExpr(expr, vars) {
+  const tokens = [];
+  const re = /\s*([0-9]+(?:\.[0-9]+)?|[A-Za-z_][A-Za-z0-9_]*|[+\-*/(),])\s*/g;
+  let pos = 0;
+  while (pos < expr.length) {
+    re.lastIndex = pos;
+    const m = re.exec(expr);
+    if (!m || m.index !== pos) return NaN;
+    tokens.push(m[1]);
+    pos = re.lastIndex;
+  }
+  let idx = 0;
+  const peek = () => tokens[idx];
+  const take = () => tokens[idx++];
+
+  function parseExpr() {
+    let val = parseTerm();
+    while (peek() === "+" || peek() === "-") {
+      const op = take();
+      const rhs = parseTerm();
+      val = op === "+" ? val + rhs : val - rhs;
+    }
+    return val;
+  }
+  function parseTerm() {
+    let val = parseUnary();
+    while (peek() === "*" || peek() === "/") {
+      const op = take();
+      const rhs = parseUnary();
+      val = op === "*" ? val * rhs : rhs === 0 ? NaN : val / rhs;
+    }
+    return val;
+  }
+  function parseUnary() {
+    if (peek() === "-") {
+      take();
+      return -parseUnary();
+    }
+    if (peek() === "+") {
+      take();
+      return parseUnary();
+    }
+    return parsePrimary();
+  }
+  function parsePrimary() {
+    const tok = peek();
+    if (tok == null) return NaN;
+    if (tok === "(") {
+      take();
+      const v = parseExpr();
+      if (peek() === ")") take();
+      return v;
+    }
+    if (/^[0-9]/.test(tok)) {
+      take();
+      return Number(tok);
+    }
+    if (/^[A-Za-z_]/.test(tok)) {
+      take();
+      if (peek() === "(") {
+        take();
+        const args = [];
+        if (peek() !== ")") {
+          args.push(parseExpr());
+          while (peek() === ",") {
+            take();
+            args.push(parseExpr());
+          }
+        }
+        if (peek() === ")") take();
+        if (tok === "min") return Math.min(...args);
+        if (tok === "max") return Math.max(...args);
+        if (tok === "abs") return Math.abs(args[0] ?? NaN);
+        return NaN;
+      }
+      return Object.prototype.hasOwnProperty.call(vars, tok) ? Number(vars[tok]) : NaN;
+    }
+    return NaN;
+  }
+
+  const res = parseExpr();
+  return idx === tokens.length && Number.isFinite(res) ? res : NaN;
+}
+
+function evaluateDerivedFormulas(formulaText, rawCounters) {
+  const vars = { ...rawCounters };
+  const results = [];
+  for (const rawLine of (formulaText || "").split("\n")) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith("//")) continue;
+    const sep = line.includes(":=") ? ":=" : "=";
+    const eq = line.indexOf(sep);
+    if (eq <= 0) continue;
+    const name = line.slice(0, eq).trim();
+    const expr = line.slice(eq + sep.length).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
+    const val = evalDerivedExpr(expr, vars);
+    if (Number.isFinite(val)) {
+      vars[name] = val;
+      if (!name.startsWith("_")) {
+        results.push({ name, expr, value: val, ok: true });
+      }
+    } else if (!name.startsWith("_")) {
+      results.push({ name, expr, value: null, ok: false });
+    }
+  }
+  return results;
+}
+
+function highlightSourceLine(rawText) {
+  const esc = escapeHtml(rawText || " ");
+  // Comments (# or //)
+  const hashIdx = esc.search(/(^|\s)(#|\/\/)/);
+  let codePart = esc;
+  let commentPart = "";
+  if (hashIdx >= 0) {
+    codePart = esc.slice(0, hashIdx);
+    commentPart = `<span class="kl-src-cm">${esc.slice(hashIdx)}</span>`;
+  }
+  const tinted = codePart
+    .replace(
+      /\b(def|return|import|from|as|for|in|if|else|elif|with|const|constexpr|__global__|__device__|float|int|void)\b/g,
+      '<span class="kl-src-kw">$1</span>'
+    )
+    .replace(/\b(tl\.[a-zA-Z0-9_]+|torch\.[a-zA-Z0-9_]+|@[a-zA-Z0-9_.]+)\b/g, '<span class="kl-src-fn">$1</span>')
+    .replace(/\b(\d+(?:\.\d+)?(?:e[+-]?\d+)?)\b/g, '<span class="kl-src-num">$1</span>');
+  return tinted + commentPart;
+}
 
 function fmtInt(v) {
   return v == null ? "—" : Number(v).toLocaleString();
@@ -91,6 +226,7 @@ export async function mountKernelLab(container, ctx) {
   const isZh = () => getLang() === "zh";
   const draft = (ctx.drafts.kernelLab ||= {
     captureOpen: false,
+    glossaryOpen: false,
     captureTab: "playground", // "playground" | "command" | "scan"
     presetId: "triton_vector_add",
     code: "",
@@ -101,12 +237,17 @@ export async function mountKernelLab(container, ctx) {
     simdSelect: 0,
     collectPmc: true,
     scanDir: localStorage.getItem(LAST_SCAN_KEY) || "/tmp",
-    latencyMode: "nonhidden", // "nonhidden" | "total"
+    latencyMode: "nonhidden", // "nonhidden" | "total" | "mean"
     activeSubTab: "isa", // "isa" | "flame" | "occ" | "pmc"
     selectedCaptureId: null,
     selectedDispatchKey: null,
     waveMode: "cu",
+    diffBaseKey: "",
+    diffCandKey: "",
+    lastDiff: null,
+    derivedFormulas: localStorage.getItem(DERIVED_FORMULAS_KEY) || DEFAULT_DERIVED_FORMULAS,
   });
+  const klPage = ctx.klPage || "inspect"; // "inspect" | "diff"
 
   let envData = null;
   let captures = [];
@@ -132,19 +273,29 @@ export async function mountKernelLab(container, ctx) {
   container.innerHTML = `
     <div class="view-header">
       <div>
-        <h1>${escapeHtml(t("kl_title"))}</h1>
-        <p class="subtitle">${escapeHtml(t("kl_sub"))}</p>
+        <div class="row-gap">
+          <h1>${escapeHtml(klPage === "diff" ? t("kl_diff_page_title") : t("kl_title"))}</h1>
+          <span class="badge badge-green">${escapeHtml(t("kl_standalone_badge"))}</span>
+        </div>
+        <p class="subtitle">${escapeHtml(klPage === "diff" ? t("kl_diff_page_sub") : t("kl_sub"))}</p>
       </div>
       <div class="header-actions">
         <span id="kl-env-badge" class="badge">rocprofv3 …</span>
-        <div class="kl-lat-toggle" title="切换总延迟与隐藏延迟分析模式">
-          <button class="btn btn-xs ${draft.latencyMode === "nonhidden" ? "btn-primary" : "btn-secondary"}" data-lat-mode="nonhidden">${escapeHtml(t("kl_mode_nonhidden"))}</button>
-          <button class="btn btn-xs ${draft.latencyMode === "total" ? "btn-primary" : "btn-secondary"}" data-lat-mode="total">${escapeHtml(t("kl_mode_total"))}</button>
-        </div>
+        ${
+          klPage === "inspect"
+            ? `<div class="kl-lat-toggle" title="切换指令延迟权重">
+                <button class="btn btn-xs ${draft.latencyMode === "nonhidden" ? "btn-primary" : "btn-secondary"}" data-lat-mode="nonhidden">${escapeHtml(t("kl_mode_nonhidden"))}</button>
+                <button class="btn btn-xs ${draft.latencyMode === "total" ? "btn-primary" : "btn-secondary"}" data-lat-mode="total">${escapeHtml(t("kl_mode_total"))}</button>
+                <button class="btn btn-xs ${draft.latencyMode === "mean" ? "btn-primary" : "btn-secondary"}" data-lat-mode="mean">${escapeHtml(t("kl_mode_mean"))}</button>
+              </div>`
+            : ""
+        }
+        <button id="kl-toggle-glossary" class="btn btn-secondary btn-sm">? ${escapeHtml(t("kl_btn_glossary"))}</button>
         <button id="kl-toggle-cap" class="btn btn-primary btn-sm">+ ${escapeHtml(t("kl_btn_new_cap"))}</button>
       </div>
     </div>
 
+    <div id="kl-glossary-drawer" class="card" style="display:none;"></div>
     <div id="kl-capture-drawer" class="card" style="display:none;"></div>
     <div id="kl-history-strip" class="history-pills"></div>
     <div id="kl-running-banner" class="card" style="display:none;"></div>
@@ -152,11 +303,59 @@ export async function mountKernelLab(container, ctx) {
   `;
 
   const envBadgeEl = container.querySelector("#kl-env-badge");
+  const glossaryEl = container.querySelector("#kl-glossary-drawer");
   const drawerEl = container.querySelector("#kl-capture-drawer");
   const historyEl = container.querySelector("#kl-history-strip");
   const runningEl = container.querySelector("#kl-running-banner");
   const workspaceEl = container.querySelector("#kl-workspace");
   const toggleCapBtn = container.querySelector("#kl-toggle-cap");
+  const toggleGlossaryBtn = container.querySelector("#kl-toggle-glossary");
+
+  function renderGlossaryDrawer() {
+    glossaryEl.style.display = draft.glossaryOpen ? "flex" : "none";
+    if (!draft.glossaryOpen) return;
+    const items = isZh()
+      ? [
+          ["ATT / SQTT", "GPU 硬件级线程跟踪（Shader Quad Thread Trace），记录目标 CU/SIMD 上每条 Wave 的逐周期指令发射与停顿。"],
+          ["Nonhidden vs Hidden Latency", "按管线优先级 (WMMA > VALU > VMEM/LDS > SALU) 扣除已被同 SIMD 其他忙碌管线掩盖的等待周期；优化应优先聚焦 Nonhidden 热点。"],
+          ["s_waitcnt (vmcnt / lgkmcnt)", "硬件访存同步指令：`vmcnt` 等全局内存 Load，`lgkmcnt` 等 LDS/SMEM；左侧 SVG 弧线展示其等待的具体访存指令。"],
+          ["CU / Pipe Util / Global View", "CU 看单 SIMD 各 Wave 逐周期执行与红纹 Stall；Pipe Util 隐藏停顿找硬件管线气泡；Global View 看全卡所有 CU 并发与尾波效应 (Tail Effect)。"],
+          ["VGPR / LDS 占用率上限", "RDNA3/3.5 (gfx11) 每 SIMD 共 1536 VGPR（24 对齐）、每 WGP 64 KiB LDS、上限 16 Waves/SIMD；高 VGPR（如 256）会将并发波压到 ≤5/16。"],
+          ["独立 CLI 启动命令", "`uv run tracedash kernel-lab --host 0.0.0.0 --port 9000 --att-dir /path/to/att`（零推理框架独立启动单算子工作台）"],
+        ]
+      : [
+          ["ATT / SQTT", "Hardware Shader Quad Thread Trace capturing cycle-accurate wave instruction issue & stall tokens on a target CU/SIMD."],
+          ["Nonhidden vs Hidden Latency", "Subtracts cycles hidden behind higher-priority busy pipes (WMMA > VALU > VMEM/LDS > SALU); optimize Nonhidden hotspots first."],
+          ["s_waitcnt (vmcnt / lgkmcnt)", "Memory sync barriers: vmcnt waits on global VMEM loads, lgkmcnt waits on LDS/SMEM. SVG arcs link each wait to its source memory ops."],
+          ["CU / Pipe Util / Global View", "CU shows per-slot wave execution + red stall stripes; Pipe Util hides stalls to expose pipeline bubbles; Global View shows all-CU launch balance & tail effect."],
+          ["VGPR / LDS Occupancy Ceiling", "RDNA3/3.5 (gfx11) has 1536 VGPRs/SIMD (24-aligned), 64 KiB LDS/WGP, max 16 waves/SIMD. High VGPRs (e.g. 256) cap active waves to <=5/16."],
+          ["Standalone CLI", "`uv run tracedash kernel-lab --host 0.0.0.0 --port 9000 --att-dir /path/to/att` launches Kernel Studio standalone with zero serving engines."],
+        ];
+    glossaryEl.innerHTML = `
+      <div class="card-header">
+        <strong>${escapeHtml(t("kl_glossary_title"))}</strong>
+        <button class="btn btn-secondary btn-xs" id="kl-close-glossary">&times;</button>
+      </div>
+      <div class="kl-glossary-grid">
+        ${items
+          .map(
+            ([k, desc]) =>
+              `<div class="kl-gloss-item"><strong class="mono" style="color:var(--accent);">${escapeHtml(k)}</strong><div class="muted" style="font-size:11.5px;line-height:1.5;">${escapeHtml(desc)}</div></div>`
+          )
+          .join("")}
+      </div>
+    `;
+    glossaryEl.querySelector("#kl-close-glossary")?.addEventListener("click", () => {
+      draft.glossaryOpen = false;
+      renderGlossaryDrawer();
+    });
+  }
+
+  toggleGlossaryBtn.addEventListener("click", () => {
+    draft.glossaryOpen = !draft.glossaryOpen;
+    renderGlossaryDrawer();
+  });
+  renderGlossaryDrawer();
 
   function setDrawerOpen(open) {
     draft.captureOpen = open;
@@ -553,6 +752,12 @@ export async function mountKernelLab(container, ctx) {
 
   async function refreshCaptures(preferId = null) {
     captures = await apiJson("/api/kernel-lab/captures");
+    if (klPage === "diff") {
+      historyEl.innerHTML = "";
+      runningEl.style.display = "none";
+      renderKernelDiffPage();
+      return;
+    }
     if (preferId && captures.some((c) => c.capture_id === preferId)) {
       draft.selectedCaptureId = preferId;
       draft.selectedDispatchKey = null;
@@ -567,6 +772,310 @@ export async function mountKernelLab(container, ctx) {
       return;
     }
     await selectCapture(draft.selectedCaptureId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Dedicated Single-Kernel A/B Microarchitecture Diff Page
+  // -------------------------------------------------------------------------
+  function renderKernelDiffPage() {
+    if (waveCanvas) {
+      waveCanvas.destroy();
+      waveCanvas = null;
+    }
+    disposeChartsIn(workspaceEl);
+
+    const choices = [];
+    for (const c of captures) {
+      if (c.status !== "done") continue;
+      for (const d of c.dispatches || []) {
+        choices.push({
+          val: `${c.capture_id}::${d.key}`,
+          captureId: c.capture_id,
+          dispatchKey: d.key,
+          label: `${c.name} · ${d.short_name} (gfx${d.gfxip || "?"}, ${d.wave_count}w)`,
+        });
+      }
+    }
+
+    if (choices.length < 2) {
+      workspaceEl.innerHTML = `
+        <div class="empty-state">
+          <p style="font-size:14px;color:var(--text);margin:0 0 6px;">${escapeHtml(t("kl_diff_need_two"))}</p>
+          <p style="margin:0;">${escapeHtml(t("kl_empty_sub"))}</p>
+        </div>
+      `;
+      return;
+    }
+
+    if (!draft.diffBaseKey || !choices.some((x) => x.val === draft.diffBaseKey)) {
+      draft.diffBaseKey = choices[choices.length - 1].val;
+    }
+    if (
+      !draft.diffCandKey ||
+      !choices.some((x) => x.val === draft.diffCandKey) ||
+      draft.diffCandKey === draft.diffBaseKey
+    ) {
+      draft.diffCandKey = choices.find((x) => x.val !== draft.diffBaseKey)?.val || choices[0].val;
+    }
+
+    const optHtml = (sel) =>
+      choices
+        .map(
+          (ch) =>
+            `<option value="${escapeHtml(ch.val)}" ${ch.val === sel ? "selected" : ""}>${escapeHtml(ch.label)}</option>`
+        )
+        .join("");
+
+    workspaceEl.innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <h3>${escapeHtml(t("kl_diff_select_title"))}</h3>
+          <span class="hint">${escapeHtml(t("kl_diff_select_hint"))}</span>
+        </div>
+        <div class="form-row">
+          <label style="flex:1;">
+            <span>${escapeHtml(t("lab_base"))}</span>
+            <select id="kl-diff-base" class="mono">${optHtml(draft.diffBaseKey)}</select>
+          </label>
+          <label style="flex:1;">
+            <span>${escapeHtml(t("lab_cand"))}</span>
+            <select id="kl-diff-cand" class="mono">${optHtml(draft.diffCandKey)}</select>
+          </label>
+          <button id="kl-btn-run-diff" class="btn btn-primary">${escapeHtml(t("lab_btn_diff"))}</button>
+        </div>
+        <div id="kl-diff-err" class="muted mono" style="color:var(--red);font-size:12px;"></div>
+      </div>
+      <div id="kl-diff-result"></div>
+    `;
+
+    const baseSel = workspaceEl.querySelector("#kl-diff-base");
+    const candSel = workspaceEl.querySelector("#kl-diff-cand");
+    const errEl = workspaceEl.querySelector("#kl-diff-err");
+    const resEl = workspaceEl.querySelector("#kl-diff-result");
+
+    const runDiff = async () => {
+      errEl.textContent = "";
+      draft.diffBaseKey = baseSel.value;
+      draft.diffCandKey = candSel.value;
+      if (draft.diffBaseKey === draft.diffCandKey) {
+        errEl.textContent = t("lab_need_two_distinct");
+        return;
+      }
+      const [bcid, bdk] = draft.diffBaseKey.split("::");
+      const [ccid, cdk] = draft.diffCandKey.split("::");
+      resEl.innerHTML = `<div class="empty-state">${escapeHtml(t("kl_loading_dispatch"))} A/B …</div>`;
+      try {
+        draft.lastDiff = await apiJson("/api/kernel-lab/diff", {
+          method: "POST",
+          body: JSON.stringify({
+            baseline_capture_id: bcid,
+            baseline_dispatch_key: bdk,
+            candidate_capture_id: ccid,
+            candidate_dispatch_key: cdk,
+          }),
+        });
+        paintKernelDiffResult(resEl, draft.lastDiff);
+      } catch (err) {
+        resEl.innerHTML = "";
+        errEl.textContent = err.message;
+      }
+    };
+
+    workspaceEl.querySelector("#kl-btn-run-diff").addEventListener("click", runDiff);
+    if (draft.lastDiff) {
+      paintKernelDiffResult(resEl, draft.lastDiff);
+    } else {
+      runDiff();
+    }
+  }
+
+  function paintKernelDiffResult(resEl, d) {
+    disposeChartsIn(resEl);
+    const m = d.metrics;
+    const spColor = (v) => (v == null ? "var(--text)" : v >= 1.0 ? "var(--green)" : "var(--red)");
+    const deltaColor = (v) => (v < 0 ? "var(--green)" : v > 0 ? "var(--red)" : "var(--muted)");
+    const hidDelta = m.cand_hidden_pct - m.base_hidden_pct;
+    const stDelta = m.cand_stall_pct - m.base_stall_pct;
+
+    resEl.innerHTML = `
+      <div class="kpi-grid kpi-grid-5" style="margin-top:12px;">
+        <div class="kpi-card">
+          <div class="kpi-label">Nonhidden Speedup</div>
+          <div class="kpi-value" style="color:${spColor(d.nonhidden_speedup)};">${d.nonhidden_speedup != null ? `${d.nonhidden_speedup}x` : "—"}</div>
+          <div class="kpi-sub">${fmtInt(m.base_nonhidden)} → ${fmtInt(m.cand_nonhidden)} cyc</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Total Cycles Speedup</div>
+          <div class="kpi-value" style="color:${spColor(d.total_speedup)};">${d.total_speedup != null ? `${d.total_speedup}x` : "—"}</div>
+          <div class="kpi-sub">${fmtInt(m.base_total)} → ${fmtInt(m.cand_total)} cyc</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">HW Duration Speedup</div>
+          <div class="kpi-value" style="color:${spColor(d.duration_speedup)};">${d.duration_speedup != null ? `${d.duration_speedup}x` : "—"}</div>
+          <div class="kpi-sub">${fmtDurationNs(m.base_duration_ns)} → ${fmtDurationNs(m.cand_duration_ns)}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Hidden % / Stall %</div>
+          <div class="kpi-value">${m.cand_hidden_pct}% <span style="font-size:12px;color:${hidDelta >= 0 ? "var(--green)" : "var(--amber)"};">(${hidDelta >= 0 ? "+" : ""}${hidDelta.toFixed(1)}pp)</span></div>
+          <div class="kpi-sub">Stall ${m.base_stall_pct}% → ${m.cand_stall_pct}% (${stDelta >= 0 ? "+" : ""}${stDelta.toFixed(1)}pp)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">VGPR / LDS / Peak Waves</div>
+          <div class="kpi-value">${m.base_vgpr ?? "—"} → ${m.cand_vgpr ?? "—"}V</div>
+          <div class="kpi-sub">LDS ${fmtBytes(m.base_lds)} → ${fmtBytes(m.cand_lds)} · ${m.base_peak_waves}→${m.cand_peak_waves}w</div>
+        </div>
+      </div>
+
+      <div class="grid-2" style="margin-top:12px;">
+        <div class="card">
+          <div class="card-header">
+            <h3>${escapeHtml(t("kl_diff_pipe_title"))}</h3>
+            <span class="hint">Nonhidden Cycles Δ (负数=加速)</span>
+          </div>
+          <div id="kl-diff-pipe-chart" class="chart-box" style="height:250px;"></div>
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h3>${escapeHtml(t("kl_diff_pipe_table"))}</h3>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Pipe</th>
+                  <th class="num">Base (A)</th>
+                  <th class="num">Cand (B)</th>
+                  <th class="num">Δ Nonhidden</th>
+                  <th class="num">Δ Stall</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${(d.pipe_diffs || [])
+                  .map(
+                    (p) => `
+                  <tr>
+                    <td><span class="kw-swatch" style="background:${KIND_BAR_COLORS[p.pipe] || "#64748b"};margin-right:6px;"></span><strong>${escapeHtml(KIND_LABELS[p.pipe] || p.pipe.toUpperCase())}</strong></td>
+                    <td class="num">${fmtInt(p.base_nonhidden)}</td>
+                    <td class="num">${fmtInt(p.cand_nonhidden)}</td>
+                    <td class="num" style="color:${deltaColor(p.delta_nonhidden)};font-weight:600;">${p.delta_nonhidden > 0 ? "+" : ""}${fmtInt(p.delta_nonhidden)}</td>
+                    <td class="num" style="color:${deltaColor(p.delta_stall)};">${p.delta_stall > 0 ? "+" : ""}${fmtInt(p.delta_stall)}</td>
+                  </tr>
+                `
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:12px;">
+        <div class="card-header">
+          <h3>${escapeHtml(t("kl_diff_op_title"))}</h3>
+          <button id="kl-diff-copy-md" class="btn btn-secondary btn-xs">${escapeHtml(t("lab_btn_copy_md"))}</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ISA Mnemonic</th>
+                <th class="num">Hits A→B</th>
+                <th class="num">Base Nonhidden</th>
+                <th class="num">Cand Nonhidden</th>
+                <th class="num">Δ Nonhidden</th>
+                <th class="num">Δ Stall</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${(d.mnemonic_diffs || [])
+                .map(
+                  (r) => `
+                <tr>
+                  <td class="mono"><strong>${escapeHtml(r.mnemonic)}</strong></td>
+                  <td class="num">${fmtInt(r.base_hits)} → ${fmtInt(r.cand_hits)}</td>
+                  <td class="num">${fmtInt(r.base_nonhidden)}</td>
+                  <td class="num">${fmtInt(r.cand_nonhidden)}</td>
+                  <td class="num" style="color:${deltaColor(r.delta_nonhidden)};font-weight:600;">${r.delta_nonhidden > 0 ? "+" : ""}${fmtInt(r.delta_nonhidden)}</td>
+                  <td class="num" style="color:${deltaColor(r.delta_stall)};">${r.delta_stall > 0 ? "+" : ""}${fmtInt(r.delta_stall)}</td>
+                </tr>
+              `
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      ${
+        (d.pmc_diffs || []).length
+          ? `<div class="card" style="margin-top:12px;">
+              <div class="card-header"><h3>PMC Hardware Counter Diff</h3></div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th>Counter</th><th class="num">Base (A)</th><th class="num">Cand (B)</th><th class="num">Delta</th></tr></thead>
+                  <tbody>
+                    ${d.pmc_diffs
+                      .map(
+                        (p) =>
+                          `<tr><td class="mono">${escapeHtml(p.counter)}</td><td class="num">${fmtInt(Math.round(p.base))}</td><td class="num">${fmtInt(Math.round(p.cand))}</td><td class="num">${p.delta > 0 ? "+" : ""}${fmtInt(Math.round(p.delta))}</td></tr>`
+                      )
+                      .join("")}
+                  </tbody>
+                </table>
+              </div>
+            </div>`
+          : ""
+      }
+    `;
+
+    resEl.querySelector("#kl-diff-copy-md")?.addEventListener("click", async () => {
+      await navigator.clipboard?.writeText(d.markdown || "").catch(() => {});
+      const btn = resEl.querySelector("#kl-diff-copy-md");
+      if (btn) btn.textContent = "✓ Copied";
+      setTimeout(() => {
+        if (btn) btn.textContent = t("lab_btn_copy_md");
+      }, 1500);
+    });
+
+    // Diverging pipe delta bar chart
+    const chEl = resEl.querySelector("#kl-diff-pipe-chart");
+    const chart = initChart(chEl);
+    if (chart && (d.pipe_diffs || []).length) {
+      const c = getChartTheme();
+      const items = d.pipe_diffs.slice(0, 8).reverse();
+      chart.setOption({
+        backgroundColor: "transparent",
+        tooltip: {
+          trigger: "axis",
+          axisPointer: { type: "shadow" },
+          backgroundColor: c.tooltipBg,
+          borderColor: c.axis,
+          textStyle: { color: c.text, fontFamily: "Maple Mono, monospace", fontSize: 11.5 },
+        },
+        grid: { left: 78, right: 24, top: 14, bottom: 28 },
+        xAxis: {
+          type: "value",
+          axisLabel: { color: c.label },
+          splitLine: { lineStyle: { color: c.grid } },
+        },
+        yAxis: {
+          type: "category",
+          data: items.map((x) => KIND_LABELS[x.pipe] || x.pipe.toUpperCase()),
+          axisLabel: { color: c.label, fontFamily: "Maple Mono, monospace" },
+          axisLine: { lineStyle: { color: c.axis } },
+        },
+        series: [
+          {
+            name: "Δ Nonhidden (cyc)",
+            type: "bar",
+            data: items.map((x) => ({
+              value: x.delta_nonhidden,
+              itemStyle: { color: x.delta_nonhidden <= 0 ? "#22c55e" : "#ef4444", borderRadius: 4 },
+            })),
+          },
+        ],
+      });
+    }
   }
 
   async function selectCapture(captureId) {
@@ -879,6 +1388,10 @@ export async function mountKernelLab(container, ctx) {
     }
     waveCanvas = new KernelWaveCanvas(host, activeWave, getIsaMap(), {
       mode: draft.waveMode,
+      globalView: activeOverview?.occupancy?.global_view || null,
+      onModeChange: (m) => {
+        draft.waveMode = m;
+      },
       onSelectToken: (tok) => {
         selectIsaInstruction(tok.line, tok.iteration || 0, { scrollIsa: true, focusWave: false });
       },
@@ -993,7 +1506,16 @@ export async function mountKernelLab(container, ctx) {
   // -------------------------------------------------------------------------
   function renderIsaAndSource(body, { scrollToSelected = false } = {}) {
     const ov = activeOverview;
-    const useNonhidden = draft.latencyMode === "nonhidden";
+    const latMode = draft.latencyMode; // "nonhidden" | "total" | "mean"
+    const rowMetric = (r) =>
+      latMode === "nonhidden"
+        ? r.nonhidden_latency
+        : latMode === "mean"
+          ? r.mean_latency
+          : r.latency;
+    const latColTitle =
+      latMode === "nonhidden" ? "Nonhidden" : latMode === "mean" ? "Mean cyc" : "Total cyc";
+    const useNonhidden = latMode === "nonhidden";
 
     // Build wave-specific waitcnt lookup (target wave preferred over overview default)
     const waitSources = new Map();
@@ -1052,10 +1574,26 @@ export async function mountKernelLab(container, ctx) {
       visibleRows.push(r);
     }
 
-    const maxRowLat = Math.max(
-      1,
-      ...visibleRows.map((r) => (useNonhidden ? r.nonhidden_latency : r.latency) || 0)
-    );
+    const maxRowLat = Math.max(1, ...visibleRows.map((r) => rowMetric(r) || 0));
+
+    // Top-8 Hotspot ISA Quick-Jump Strip
+    const topHotIsa = [...rows]
+      .filter((r) => r.hitcount > 0 && rowMetric(r) > 0)
+      .sort((a, b) => rowMetric(b) - rowMetric(a))
+      .slice(0, 8);
+    const topHotHtml = topHotIsa.length
+      ? `
+        <div class="kl-hot-strip">
+          <span class="history-prefix">${escapeHtml(t("kl_top_hot_isa"))}:</span>
+          ${topHotIsa
+            .map(
+              (r) =>
+                `<button type="button" class="history-pill ${r.line === selectedIsaLine ? "active" : ""}" data-hot-jump="${r.line}" title="${escapeHtml(r.inst)}"><span class="kw-swatch" style="background:${KIND_BAR_COLORS[r.kind] || "#64748b"}"></span><span>#${r.line} ${escapeHtml(r.mnemonic)}</span><strong style="color:var(--accent);">${fmtInt(Math.round(rowMetric(r)))}</strong></button>`
+            )
+            .join("")}
+        </div>
+      `
+      : "";
 
     const sources = ov.sources || [];
     const curSource = sources.find((s) => s.path === activeSourceFile) || sources[0] || null;
@@ -1102,7 +1640,7 @@ export async function mountKernelLab(container, ctx) {
                   <span class="kl-src-heat">
                     ${val > 0 ? `<span class="kl-heat-fill" style="width:${pct.toFixed(1)}%"></span><span class="kl-heat-num mono">${fmtInt(val)}</span>` : ""}
                   </span>
-                  <code class="kl-src-code mono">${escapeHtml(l.text || " ")}</code>
+                  <code class="kl-src-code mono">${highlightSourceLine(l.text || " ")}</code>
                 </div>
               `;
             })
@@ -1169,6 +1707,7 @@ export async function mountKernelLab(container, ctx) {
     }
 
     body.innerHTML = `
+      ${topHotHtml}
       <div class="kl-isa-toolbar">
         <input id="kl-isa-search" class="mono" type="text" value="${escapeHtml(isaSearch)}" placeholder="${escapeHtml(t("kl_isa_search_ph"))}" style="width:240px;" />
         <select id="kl-isa-pipe" class="pill-select">
@@ -1201,7 +1740,7 @@ export async function mountKernelLab(container, ctx) {
                   <th style="width:42px;">#</th>
                   <th>ISA Instruction</th>
                   <th class="num" style="width:58px;">Hit</th>
-                  <th class="num" style="width:94px;">${useNonhidden ? "Nonhidden" : "Latency"}</th>
+                  <th class="num" style="width:94px;">${latColTitle}</th>
                   <th class="num" style="width:74px;">Hidden</th>
                   <th class="num" style="width:68px;">Stall</th>
                   <th style="width:112px;">Wait / Src</th>
@@ -1219,7 +1758,7 @@ export async function mountKernelLab(container, ctx) {
                         </tr>
                       `;
                     }
-                    const shownLat = useNonhidden ? r.nonhidden_latency : r.latency;
+                    const shownLat = rowMetric(r);
                     const barPct = shownLat > 0 ? Math.min(100, (shownLat / maxRowLat) * 100) : 0;
                     const isSel = r.line === selectedIsaLine;
                     const isSrcHl = sourceIsaHighlightSet.has(r.line);
@@ -1239,9 +1778,9 @@ export async function mountKernelLab(container, ctx) {
                     const wBy = waitedBy.get(r.line) || r.waited_by || [];
                     let depTag = "";
                     if (wSrcs.length) {
-                      depTag = `<span class="kl-dep-pill kl-dep-wait" title="Waits on lines: ${wSrcs.join(", ")}">← ${wSrcs.length} mem</span>`;
+                      depTag = `<button type="button" class="kl-dep-pill kl-dep-wait" data-dep-jump="${wSrcs[0]}" title="点击跳转至访存指令 #${wSrcs[0]} (共等待: ${wSrcs.join(", ")})">← ${wSrcs.length} mem</button>`;
                     } else if (wBy.length) {
-                      depTag = `<span class="kl-dep-pill kl-dep-mem" title="Waited by s_waitcnt #${wBy[0]}">→ #${wBy[0]}</span>`;
+                      depTag = `<button type="button" class="kl-dep-pill kl-dep-mem" data-dep-jump="${wBy[0]}" title="点击跳转至等待指令 s_waitcnt #${wBy[0]}">→ #${wBy[0]}</button>`;
                     } else if (r.source_line > 0) {
                       depTag = `<span class="muted mono" style="font-size:10.5px;">L${r.source_line}</span>`;
                     }
@@ -1251,6 +1790,8 @@ export async function mountKernelLab(container, ctx) {
                     const spIdx = trimmed.search(/\s/);
                     const mnem = spIdx > 0 ? trimmed.slice(0, spIdx) : trimmed;
                     const rest = spIdx > 0 ? trimmed.slice(spIdx) : "";
+                    const shownStr =
+                      latMode === "mean" ? Number(shownLat).toFixed(1) : fmtInt(shownLat);
 
                     return `
                       <tr class="${rowCls}" data-isa-line="${r.line}">
@@ -1258,7 +1799,7 @@ export async function mountKernelLab(container, ctx) {
                         <td class="mono kl-isa-code"><span class="kl-op-${escapeHtml(r.kind)}">${escapeHtml(mnem)}</span><span class="kl-operands">${escapeHtml(rest)}</span></td>
                         <td class="num">${r.hitcount > 0 ? fmtInt(r.hitcount) : "—"}</td>
                         <td class="num kl-lat-cell">
-                          ${shownLat > 0 ? `<span class="kl-cell-bar" style="width:${barPct.toFixed(1)}%"></span><span>${fmtInt(shownLat)}</span>` : "—"}
+                          ${shownLat > 0 ? `<span class="kl-cell-bar" style="width:${barPct.toFixed(1)}%"></span><span>${shownStr}</span>` : "—"}
                         </td>
                         <td class="num muted">${r.hidden_latency > 0 ? fmtInt(r.hidden_latency) : "—"}</td>
                         <td class="num" style="color:${r.stall > 0 ? "var(--amber)" : "var(--muted)"};">${r.stall > 0 ? fmtInt(r.stall) : "—"}</td>
@@ -1274,6 +1815,21 @@ export async function mountKernelLab(container, ctx) {
         <div class="kl-pane kl-src-pane">${rightPaneHtml}</div>
       </div>
     `;
+
+    // Bind Top-8 Hotspot Quick Jump
+    body.querySelectorAll("[data-hot-jump]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        selectIsaInstruction(Number(btn.dataset.hotJump), 0, { scrollIsa: true, focusWave: true });
+      });
+    });
+
+    // Bind direct waitcnt dependency jump pills
+    body.querySelectorAll("[data-dep-jump]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        selectIsaInstruction(Number(btn.dataset.depJump), 0, { scrollIsa: true, focusWave: true });
+      });
+    });
 
     // Bind toolbar
     const searchEl = body.querySelector("#kl-isa-search");
@@ -1562,12 +2118,44 @@ export async function mountKernelLab(container, ctx) {
   // -------------------------------------------------------------------------
   function renderOccupancyAndStates(body) {
     const ov = activeOverview;
+    const lim = ov.occupancy_limits;
+    const limBarHtml = lim
+      ? `
+        <div class="kl-occ-limit-card">
+          <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap;margin-bottom:8px;">
+            <strong>${escapeHtml(t("kl_occ_limiter_title"))} · ${escapeHtml(lim.arch_family)} (Wave${lim.wave_size})</strong>
+            <span class="badge ${lim.theoretical_occupancy_pct <= 35 ? "badge-amber" : "badge-green"}">${lim.effective_waves_per_simd} / ${lim.max_waves_per_simd} Waves/SIMD (${lim.theoretical_occupancy_pct}%) · Limiter: ${escapeHtml(lim.limiting_factor)}</span>
+          </div>
+          <div class="kl-limit-bars">
+            ${[
+              ["VGPR", lim.vgpr_limit, lim.vgpr_count ? `${lim.vgpr_count} VGPR` : "n/a"],
+              ["LDS", lim.lds_limit, fmtBytes(lim.lds_bytes)],
+              ["Workgroup", lim.wg_limit, lim.workgroup_threads ? `${lim.workgroup_threads} threads` : "n/a"],
+            ]
+              .map(([label, val, sub]) => {
+                const pct = Math.min(100, (val / Math.max(1, lim.max_waves_per_simd)) * 100);
+                const isBottleneck = lim.limiting_factor === label;
+                return `
+                  <div class="kl-lim-row">
+                    <span class="mono" style="width:92px;font-weight:600;color:${isBottleneck ? "var(--amber)" : "var(--text)"};">${label}</span>
+                    <div class="kl-lim-track"><div class="kl-lim-fill" style="width:${pct.toFixed(1)}%;background:${isBottleneck ? "var(--amber)" : "var(--accent)"};"></div></div>
+                    <span class="mono" style="width:140px;text-align:right;font-size:11px;">${val}/${lim.max_waves_per_simd}w · <span class="muted">${sub}</span></span>
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+        </div>
+      `
+      : "";
+
     body.innerHTML = `
+      ${limBarHtml}
       <div class="grid-2">
         <div class="card" style="box-shadow:none;">
           <div class="card-header">
             <h3>${escapeHtml(t("kl_occ_se_title"))}</h3>
-            <span class="hint">Peak ${fmtInt(ov.occupancy?.peak_waves || 0)} waves</span>
+            <span class="hint">Peak ${fmtInt(ov.occupancy?.peak_waves || 0)} waves · Tail ${ov.occupancy?.global_view?.tail_pct ?? 0}%</span>
           </div>
           <div id="kl-occ-chart" class="chart-box" style="height:260px;"></div>
         </div>
@@ -1696,19 +2284,10 @@ export async function mountKernelLab(container, ctx) {
               </tbody>
             </table>
           </div>
-          <div class="table-wrap">
-            <h4 style="margin:0 0 8px;font-size:12.5px;">Derived Per-Wave Ratios</h4>
-            <table>
-              <thead><tr><th>Metric</th><th class="num">Value</th></tr></thead>
-              <tbody>
-                ${Object.entries(pmc.derived)
-                  .map(
-                    ([k, v]) =>
-                      `<tr><td class="mono">${escapeHtml(k)}</td><td class="num">${Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 })}</td></tr>`
-                  )
-                  .join("")}
-              </tbody>
-            </table>
+          <div class="form-stack">
+            <h4 style="margin:0;font-size:12.5px;">${escapeHtml(t("kl_derived_title"))}</h4>
+            <textarea id="kl-derived-input" class="mono kl-code-area" rows="4" spellcheck="false">${escapeHtml(draft.derivedFormulas)}</textarea>
+            <div id="kl-derived-table" class="table-wrap"></div>
           </div>
         </div>
       `
@@ -1751,6 +2330,33 @@ export async function mountKernelLab(container, ctx) {
         </div>
       </div>
     `;
+
+    if (pmc) {
+      const derivedInput = body.querySelector("#kl-derived-input");
+      const derivedTable = body.querySelector("#kl-derived-table");
+      const updateDerived = () => {
+        draft.derivedFormulas = derivedInput.value;
+        localStorage.setItem(DERIVED_FORMULAS_KEY, draft.derivedFormulas);
+        const rows = evaluateDerivedFormulas(draft.derivedFormulas, pmc.raw);
+        derivedTable.innerHTML = rows.length
+          ? `
+            <table>
+              <thead><tr><th>Derived Metric</th><th>Formula</th><th class="num">Value</th></tr></thead>
+              <tbody>
+                ${rows
+                  .map(
+                    (r) =>
+                      `<tr><td class="mono"><strong>${escapeHtml(r.name)}</strong></td><td class="mono muted" style="font-size:10.5px;">${escapeHtml(r.expr)}</td><td class="num" style="color:${r.ok ? "var(--accent)" : "var(--red)"};">${r.ok ? r.value.toLocaleString(undefined, { maximumFractionDigits: 2 }) : "ERR"}</td></tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          `
+          : `<div class="muted" style="font-size:11.5px;">输入形如 <code>Name := SQ_INSTS_VALU / SQ_WAVES</code> 的公式实时计算。</div>`;
+      };
+      derivedInput.addEventListener("input", updateDerived);
+      updateDerived();
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1775,7 +2381,12 @@ export async function mountKernelLab(container, ctx) {
   return {
     onThemeChange() {
       if (waveCanvas) waveCanvas.refreshTheme();
-      if (activeOverview) renderSubTabContent();
+      if (klPage === "diff" && draft.lastDiff) {
+        const resEl = workspaceEl.querySelector("#kl-diff-result");
+        if (resEl) paintKernelDiffResult(resEl, draft.lastDiff);
+      } else if (activeOverview) {
+        renderSubTabContent();
+      }
     },
     destroy() {
       destroyed = true;

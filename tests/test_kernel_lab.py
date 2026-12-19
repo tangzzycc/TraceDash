@@ -18,6 +18,7 @@ from tracedash.core.kernel_lab.analysis import (
     build_waitcnt_dependencies,
     classify_isa_mnemonic,
     compute_hidden_latency_for_simd,
+    compute_occupancy_limits,
 )
 from tracedash.core.kernel_lab.att_parser import (
     discover_att_dispatches,
@@ -222,6 +223,10 @@ def test_att_parser_overview_and_wave(tmp_path: Path) -> None:
     assert ov["flamegraph"]["mode"] == "source"
     assert ov["flamegraph"]["root"]["total"] == ov["summary"]["total_cycles"]
     assert ov["occupancy"]["peak_waves"] == 2
+    assert ov["occupancy"]["global_view"]["cu_count"] == 1
+    assert len(ov["occupancy"]["global_view"]["lanes"][0]["waves"]) == 2
+    assert ov["occupancy_limits"]["arch_family"] == "RDNA (gfx11)"
+    assert ov["occupancy_limits"]["effective_waves_per_simd"] >= 1
     assert ov["pmc"]["derived"]["VALU_per_wave"] == 200.0
 
     # Wave endpoint upgrades v_wmma to MATRIX lane and computes waitcnt fallback
@@ -296,4 +301,71 @@ def test_web_js_es_module_imports_resolve() -> None:
                     rf"\bexport\s+(async\s+)?(function|const|let|class)\s+{re.escape(n)}\b",
                     t_txt,
                 ), f"{f.name}: missing export {n} in {m.group(2)}"
+
+
+def test_occupancy_limiter_and_kernel_ab_diff_and_standalone_boot(tmp_path: Path) -> None:
+    lim_vgpr = compute_occupancy_limits(11, {"vgpr_count": 256, "lds_size": 0})
+    assert lim_vgpr["limiting_factor"] == "VGPR"
+    assert lim_vgpr["effective_waves_per_simd"] <= 6
+
+    dir_a = tmp_path / "att_a"
+    dir_b = tmp_path / "att_b"
+    disp_a = _make_synthetic_att_dir(dir_a)
+    disp_b = _make_synthetic_att_dir(dir_b)
+    # Speed up candidate B by halving s_waitcnt latency in code.json
+    code_b = json.loads((disp_b / "code.json").read_text(encoding="utf-8"))
+    for row in code_b["code"]:
+        if row[2] == 3:
+            row[7] = 60  # latency 160 -> 60
+            row[8] = 50  # stall 150 -> 50
+    (disp_b / "code.json").write_text(json.dumps(code_b), encoding="utf-8")
+
+    # Standalone `tracedash kernel-lab` mode auto-imports --att-dir with zero vLLM instances
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        default_workspace="kernel_lab",
+        initial_att_dirs=[str(dir_a), str(dir_b)],
+    )
+    app = create_app(settings, hardware=HardwareCollector(probes=[]), start_collectors=False)
+    with TestClient(app) as client:
+        env = client.get("/api/kernel-lab/env").json()
+        assert env["default_workspace"] == "kernel_lab"
+
+        # Cache-Control: no-store protects browser reloads from stale ES modules
+        js_resp = client.get("/js/views/kernel_lab.js")
+        assert js_resp.status_code == 200
+        assert "no-store" in js_resp.headers.get("cache-control", "")
+
+        caps = client.get("/api/kernel-lab/captures").json()
+        assert len(caps) == 2
+        cap_a = next(c for c in caps if str(dir_a.resolve()) == c["dir_path"])
+        cap_b = next(c for c in caps if str(dir_b.resolve()) == c["dir_path"])
+
+        # Same A == B rejected with 400
+        same = client.post(
+            "/api/kernel-lab/diff",
+            json={
+                "baseline_capture_id": cap_a["capture_id"],
+                "baseline_dispatch_key": disp_a.name,
+                "candidate_capture_id": cap_a["capture_id"],
+                "candidate_dispatch_key": disp_a.name,
+            },
+        )
+        assert same.status_code == 400
+
+        diff = client.post(
+            "/api/kernel-lab/diff",
+            json={
+                "baseline_capture_id": cap_a["capture_id"],
+                "baseline_dispatch_key": disp_a.name,
+                "candidate_capture_id": cap_b["capture_id"],
+                "candidate_dispatch_key": disp_b.name,
+            },
+        )
+        assert diff.status_code == 200
+        body = diff.json()
+        assert body["total_speedup"] > 1.3
+        assert body["nonhidden_speedup"] > 1.3
+        assert "Single-Kernel Microarch Diff" in body["markdown"]
+
 

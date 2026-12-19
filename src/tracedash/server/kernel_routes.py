@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from tracedash.core.kernel_lab import (
     PLAYGROUND_PRESETS,
     detect_rocprof_env,
+    diff_kernel_overviews,
     discover_att_dispatches,
     load_dispatch_overview,
     load_dispatch_wave,
@@ -40,6 +41,13 @@ class StartKernelCaptureBody(BaseModel):
 class ImportAttDirBody(BaseModel):
     path: str
     name: str = ""
+
+
+class KernelDiffBody(BaseModel):
+    baseline_capture_id: str
+    baseline_dispatch_key: str
+    candidate_capture_id: str
+    candidate_dispatch_key: str
 
 
 def _state(request: Request) -> TraceDashState:
@@ -89,6 +97,7 @@ def build_kernel_router() -> APIRouter:
         return {
             "rocprof": env.to_dict(),
             "busy": state.kernel_runner.is_busy(),
+            "default_workspace": state.settings.default_workspace,
             "gpu": gpu_summary,
             "presets": PLAYGROUND_PRESETS,
         }
@@ -318,5 +327,31 @@ def build_kernel_router() -> APIRouter:
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/diff")
+    async def diff_kernels(body: KernelDiffBody, request: Request) -> dict[str, Any]:
+        state = _state(request)
+        if (
+            body.baseline_capture_id == body.candidate_capture_id
+            and body.baseline_dispatch_key == body.candidate_dispatch_key
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Baseline (A) and Candidate (B) must be two distinct kernel dispatches.",
+            )
+        base_cap = state.store.get_kernel_capture(body.baseline_capture_id)
+        cand_cap = state.store.get_kernel_capture(body.candidate_capture_id)
+        if base_cap is None or cand_cap is None:
+            raise HTTPException(status_code=404, detail="Kernel capture not found")
+        b_dir = _resolve_dispatch_dir(base_cap, body.baseline_dispatch_key)
+        c_dir = _resolve_dispatch_dir(cand_cap, body.candidate_dispatch_key)
+        base_ov = await asyncio.to_thread(load_dispatch_overview, b_dir)
+        cand_ov = await asyncio.to_thread(load_dispatch_overview, c_dir)
+        return diff_kernel_overviews(
+            base_ov,
+            cand_ov,
+            base_label=f"{base_cap['name']} ({base_ov['short_name']})",
+            cand_label=f"{cand_cap['name']} ({cand_ov['short_name']})",
+        )
 
     return router

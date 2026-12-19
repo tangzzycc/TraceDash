@@ -24,6 +24,7 @@ from tracedash.core.kernel_lab.analysis import (
     build_waitcnt_dependencies,
     classify_isa_mnemonic,
     compute_hidden_latency_for_simd,
+    compute_occupancy_limits,
     instruction_mnemonic,
 )
 
@@ -435,7 +436,13 @@ def _downsample_xy(
 def _parse_occupancy(dispatch_dir: Path) -> dict[str, Any]:
     raw = _safe_load_json(dispatch_dir / "occupancy.json")
     if not isinstance(raw, dict):
-        return {"by_se": {}, "by_kernel": {}, "peak_waves": 0, "dispatches": {}}
+        return {
+            "by_se": {},
+            "by_kernel": {},
+            "peak_waves": 0,
+            "dispatches": {},
+            "global_view": {"clock_min": 0, "clock_max": 0, "lanes": [], "tail_pct": 0.0},
+        }
 
     dispatches: dict[str, str] = {}
     if isinstance(raw.get("dispatches"), dict):
@@ -446,19 +453,47 @@ def _parse_occupancy(dispatch_dir: Path) -> dict[str, Any]:
     by_kernel_events: dict[int, list[tuple[int, int]]] = defaultdict(list)
     peak_waves = 0
 
+    # Pair start/end occupancy records to reconstruct RCV Global View across all SEs & CUs
+    cu_waves: dict[tuple[int, int], list[list[int]]] = defaultdict(list)
+    g_min: int | None = None
+    g_max: int | None = None
+
     for se_key, arr in raw.items():
         if not se_key.isdigit() or not isinstance(arr, list) or not arr:
             continue
+        se_num = int(se_key)
         events: list[tuple[int, int]] = []
-        for row in arr:
-            if not isinstance(row, list) or len(row) < 6:
-                continue
+        active_starts: dict[tuple[int, int, int], tuple[int, int]] = {}
+        sorted_rows = sorted(
+            (r for r in arr if isinstance(r, list) and len(r) >= 6),
+            key=lambda r: int(r[0]),
+        )
+        for row in sorted_rows:
             t = int(row[0])
-            delta = 1 if int(row[4]) else -1
+            cu = int(row[1])
+            simd = int(row[2])
+            wid = int(row[3])
+            is_start = bool(int(row[4]))
             kid = int(row[5])
+            delta = 1 if is_start else -1
             events.append((t, delta))
             by_kernel_events[kid].append((t, delta))
-        events.sort(key=lambda x: x[0])
+
+            g_min = t if g_min is None else min(g_min, t)
+            g_max = t if g_max is None else max(g_max, t)
+            slot_key = (cu, simd, wid)
+            if is_start:
+                active_starts[slot_key] = (t, kid)
+            else:
+                st = active_starts.pop(slot_key, None)
+                if st is not None and t >= st[0]:
+                    cu_waves[(se_num, cu)].append([st[0], t, simd, wid, st[1]])
+
+        # Close any still-open waves at g_max
+        for (cu, simd, wid), (st_t, kid) in active_starts.items():
+            end_t = max(st_t + 1, g_max or st_t + 1)
+            cu_waves[(se_num, cu)].append([st_t, end_t, simd, wid, kid])
+
         times: list[int] = []
         counts: list[int] = []
         cur = 0
@@ -491,11 +526,41 @@ def _parse_occupancy(dispatch_dir: Path) -> dict[str, Any]:
             label = f"{label} (#{kid})"
         by_kernel[label] = _downsample_xy(times, counts, max_pts=400)
 
+    # Assemble Global View lanes (up to 48 CUs, capped cleanly for 60fps rendering)
+    global_lanes: list[dict[str, Any]] = []
+    cu_end_times: list[int] = []
+    for (se_num, cu), wlist in sorted(cu_waves.items())[:48]:
+        wlist.sort(key=lambda x: x[0])
+        if wlist:
+            cu_end_times.append(max(w[1] for w in wlist))
+        global_lanes.append(
+            {
+                "se": se_num,
+                "cu": cu,
+                "label": f"SE{se_num} · CU{cu}",
+                "wave_count": len(wlist),
+                "waves": wlist[:1200],
+            }
+        )
+
+    tail_pct = 0.0
+    if g_min is not None and g_max is not None and g_max > g_min and len(cu_end_times) >= 2:
+        cu_end_times.sort()
+        median_end = cu_end_times[len(cu_end_times) // 2]
+        tail_pct = round(max(0.0, (g_max - median_end) / (g_max - g_min)) * 100.0, 1)
+
     return {
         "by_se": by_se,
         "by_kernel": by_kernel,
         "peak_waves": peak_waves,
         "dispatches": dispatches,
+        "global_view": {
+            "clock_min": g_min or 0,
+            "clock_max": g_max or 0,
+            "cu_count": len(cu_waves),
+            "tail_pct": tail_pct,
+            "lanes": global_lanes,
+        },
     }
 
 
@@ -802,6 +867,7 @@ def load_dispatch_overview(dispatch_dir: Path) -> dict[str, Any]:
         }
 
     occupancy = _parse_occupancy(dispatch_dir)
+    occupancy_limits = compute_occupancy_limits(gfxip, kernel_meta)
     wave_states = _parse_wave_states(dispatch_dir)
     hotspot = build_hotspot_histogram(isa_lines)
     flamegraph = build_flamegraph(isa_lines, sources_out, _short_kernel_name(full_name))
@@ -887,6 +953,7 @@ def load_dispatch_overview(dispatch_dir: Path) -> dict[str, Any]:
         "hotspot": hotspot,
         "flamegraph": flamegraph,
         "occupancy": occupancy,
+        "occupancy_limits": occupancy_limits,
         "wave_states": wave_states,
         "pmc": pmc_out,
     }

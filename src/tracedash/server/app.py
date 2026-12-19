@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from tracedash import __version__
 from tracedash.config import Settings
 from tracedash.core.hardware import HardwareCollector
-from tracedash.core.kernel_lab import KernelCaptureRunner
+from tracedash.core.kernel_lab import KernelCaptureRunner, discover_att_dispatches
 from tracedash.core.models import AlertItem, InstanceConfig
 from tracedash.core.profiler import ProfileOrchestrator
 from tracedash.core.store import TelemetryStore
@@ -196,6 +196,52 @@ class TraceDashState:
                 created_at_ms=int(time.time() * 1000),
             )
             self.store.upsert_instance(inst)
+
+        # Auto-import any --att-dir directories passed via `tracedash kernel-lab`
+        for raw_dir in self.settings.initial_att_dirs:
+            target = Path(raw_dir).expanduser()
+            if not target.is_dir():
+                continue
+            resolved = target.resolve()
+            dispatches = await asyncio.to_thread(discover_att_dispatches, resolved)
+            if not dispatches:
+                continue
+            existing = next(
+                (
+                    c
+                    for c in self.store.list_kernel_captures(limit=200)
+                    if str(Path(c["dir_path"]).resolve()) == str(resolved)
+                ),
+                None,
+            )
+            if existing:
+                existing["dispatches"] = dispatches
+                self.store.save_kernel_capture(existing)
+                continue
+            now_ms = int(time.time() * 1000)
+            cap_id = f"kl_{hashlib.sha1(str(resolved).encode()).hexdigest()[:10]}"
+            self.store.save_kernel_capture(
+                {
+                    "capture_id": cap_id,
+                    "name": (
+                        dispatches[0]["short_name"]
+                        if len(dispatches) == 1
+                        else resolved.name
+                    ),
+                    "mode": "imported",
+                    "status": "done",
+                    "dir_path": str(resolved),
+                    "command": f"import {resolved}",
+                    "kernel_regex": "",
+                    "created_ms": now_ms,
+                    "finished_ms": now_ms,
+                    "dispatches": dispatches,
+                    "log_tail": (
+                        f"Auto-imported {len(dispatches)} ATT dispatch(es) from {resolved}.\n"
+                    ),
+                    "error_message": None,
+                }
+            )
 
     async def start_background_tasks(self) -> None:
         await self.register_initial_instances()

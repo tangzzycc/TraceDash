@@ -11,6 +11,8 @@ import { mountVllmOverview } from "./views/vllm_overview.js";
 import { mountVllmProfiler } from "./views/vllm_profiler.js";
 
 const state = {
+  workspace: "serving", // "serving" | "kernel_lab"
+  klPage: "inspect", // "inspect" | "diff"
   view: "hardware",
   range: "15m",
   instances: [],
@@ -25,6 +27,9 @@ const state = {
 };
 
 const viewContainer = document.querySelector("#view-container");
+const instancePickerWrapEl = document.querySelector("#instance-picker-wrap");
+const navServingEl = document.querySelector("#nav-serving");
+const navKernelEl = document.querySelector("#nav-kernel");
 const instanceSelectEl = document.querySelector("#instance-select");
 const instDotEl = document.querySelector("#inst-dot");
 const hwStripEl = document.querySelector("#hw-strip");
@@ -72,6 +77,18 @@ function renderWsStatus() {
 }
 
 function renderInstancePicker() {
+  const isKernelWs = state.workspace === "kernel_lab";
+
+  // Top-level Workspace Switcher state
+  document.querySelectorAll(".ws-switch-btn[data-workspace]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.workspace === state.workspace);
+  });
+
+  // Completely hide serving instance picker & serving nav when in Kernel Studio workspace
+  instancePickerWrapEl.style.display = isKernelWs ? "none" : "inline-flex";
+  navServingEl.style.display = isKernelWs ? "none" : "inline-flex";
+  navKernelEl.style.display = isKernelWs ? "inline-flex" : "none";
+
   if (!state.instances.length) {
     instanceSelectEl.innerHTML = `<option value="">${escapeHtml(t("no_instance_short"))}</option>`;
     instanceSelectEl.disabled = true;
@@ -89,8 +106,15 @@ function renderInstancePicker() {
     instDotEl.className = `dot ${healthy ? "dot-green" : "dot-red"}`;
   }
 
-  document.querySelectorAll(".seg-item[data-view]").forEach((btn) => {
+  navServingEl.querySelectorAll(".seg-item[data-view]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.view === state.view);
+  });
+  navKernelEl.querySelectorAll(".seg-item[data-view]").forEach((btn) => {
+    const match =
+      btn.dataset.view === "kernel_lab"
+        ? state.view === "kernel_lab" && (btn.dataset.klPage || "inspect") === state.klPage
+        : btn.dataset.view === state.view;
+    btn.classList.toggle("active", match);
   });
 
   // Show time-range dropdown ONLY on live time-series views (Overview & Hardware)
@@ -138,17 +162,25 @@ function renderAlerts(alerts) {
   }
 
   const curId = state.selectedInstanceId;
+  const isKernelWs = state.workspace === "kernel_lab";
   const localAndHost = [];
   const otherInst = [];
   for (const a of state.latestAlerts) {
     const srcInst = (a.source || "").split(":")[0];
     if (a.source === "host:0" || a.source.startsWith("rocm:") || a.source.startsWith("cuda:")) {
       localAndHost.push({ ...a, scopeLabel: t("host_alert_tag") });
+    } else if (isKernelWs) {
+      // Kernel Studio is strictly decoupled from vLLM / vLLM-Omni serving alerts
+      continue;
     } else if (!curId || srcInst === curId) {
       localAndHost.push({ ...a, scopeLabel: instanceLabelById(srcInst) });
     } else {
       otherInst.push({ ...a, scopeLabel: instanceLabelById(srcInst) });
     }
+  }
+  if (!localAndHost.length && !otherInst.length) {
+    alertBarEl.style.display = "none";
+    return;
   }
 
   alertBarEl.style.display = "flex";
@@ -181,6 +213,19 @@ async function navigate(viewName, viewOpts = {}) {
   if (state.activeViewHandle?.destroy) {
     state.activeViewHandle.destroy();
   }
+  if (viewName === "kernel_lab") {
+    state.workspace = "kernel_lab";
+    if (viewOpts.klPage) state.klPage = viewOpts.klPage;
+    const targetHash = state.klPage === "diff" ? "#kernel-lab/diff" : "#kernel-lab";
+    if (window.location.hash !== targetHash) {
+      history.replaceState(null, "", targetHash);
+    }
+  } else if (viewName !== "hardware") {
+    state.workspace = "serving";
+    if (window.location.hash.startsWith("#kernel-lab")) {
+      history.replaceState(null, "", "#serving");
+    }
+  }
   state.view = viewName;
   renderInstancePicker();
   renderAlerts(state.latestAlerts);
@@ -194,6 +239,7 @@ async function navigate(viewName, viewOpts = {}) {
     getRange: () => state.range,
     drafts: state.drafts,
     instance: curInst,
+    klPage: state.klPage,
     navigate,
     reloadInstances,
     ...viewOpts,
@@ -231,13 +277,32 @@ async function reloadInstances() {
 }
 
 // Event bindings
+document.querySelectorAll(".ws-switch-btn[data-workspace]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const ws = btn.dataset.workspace;
+    state.workspace = ws;
+    if (ws === "kernel_lab") {
+      navigate("kernel_lab", { klPage: state.klPage || "inspect" });
+    } else {
+      navigate(state.selectedInstanceId ? "vllm_overview" : "hardware");
+    }
+  });
+});
+
 document.querySelectorAll(".seg-item[data-view]").forEach((btn) => {
-  btn.addEventListener("click", () => navigate(btn.dataset.view));
+  btn.addEventListener("click", () => {
+    const klPage = btn.dataset.klPage;
+    navigate(btn.dataset.view, klPage ? { klPage } : {});
+  });
 });
 
 document.querySelector("#brand-home").addEventListener("click", (e) => {
   e.preventDefault();
-  navigate(state.selectedInstanceId ? "vllm_overview" : "hardware");
+  if (state.workspace === "kernel_lab") {
+    navigate("kernel_lab", { klPage: "inspect" });
+  } else {
+    navigate(state.selectedInstanceId ? "vllm_overview" : "hardware");
+  }
 });
 
 instanceSelectEl.addEventListener("change", () => {
@@ -331,8 +396,26 @@ async function boot() {
   state.instances = await apiJson("/api/instances");
   if (state.instances.length) {
     state.selectedInstanceId = state.instances[0].id;
+  }
+
+  let defaultWs = "auto";
+  try {
+    const klEnv = await apiJson("/api/kernel-lab/env");
+    defaultWs = klEnv.default_workspace || "auto";
+  } catch {
+    /* ignore */
+  }
+
+  const hash = window.location.hash || "";
+  if (hash.startsWith("#kernel-lab") || defaultWs === "kernel_lab") {
+    state.workspace = "kernel_lab";
+    state.klPage = hash.includes("/diff") ? "diff" : "inspect";
+    await navigate("kernel_lab", { klPage: state.klPage });
+  } else if (state.instances.length) {
+    state.workspace = "serving";
     await navigate("vllm_overview");
   } else {
+    state.workspace = "serving";
     await navigate("hardware");
   }
 

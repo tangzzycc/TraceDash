@@ -21,7 +21,12 @@
 
         <div class="nav-divider"></div>
 
-        <div class="instance-picker">
+        <div class="ws-switch" role="tablist" aria-label="Workspace">
+          <button class="ws-switch-btn active" data-workspace="serving" data-i18n="ws_mode_serving">推理服务</button>
+          <button class="ws-switch-btn" data-workspace="kernel_lab" data-i18n="ws_mode_kernel">单算子工作台</button>
+        </div>
+
+        <div class="instance-picker" id="instance-picker-wrap">
           <span id="inst-dot" class="dot dot-muted"></span>
           <select id="instance-select" class="instance-select" aria-label="vLLM Instance"></select>
           <button id="btn-add-instance" class="btn-icon-soft" title="添加 vLLM 服务">+</button>
@@ -29,13 +34,17 @@
       </div>
 
       <nav class="nav-center" aria-label="Main navigation">
-        <div class="seg-nav">
+        <div class="seg-nav" id="nav-serving">
           <button class="seg-item active" data-view="vllm_overview" data-i18n="nav_overview">推理总览</button>
           <button class="seg-item" data-view="vllm_profiler" data-i18n="nav_profiler">时间轴分析</button>
-          <button class="seg-item" data-view="kernel_lab" data-i18n="nav_kernel_lab">单算子剖析</button>
           <button class="seg-item" data-view="hardware" data-i18n="nav_hardware">GPU 遥测</button>
           <button class="seg-item" data-view="trace_lab" data-i18n="nav_lab">Trace 对比</button>
           <button class="seg-item" data-view="guide" data-i18n="nav_guide">使用指南</button>
+        </div>
+        <div class="seg-nav seg-nav-kernel" id="nav-kernel" style="display:none;">
+          <button class="seg-item active" data-view="kernel_lab" data-kl-page="inspect" data-i18n="nav_kl_inspect">微架构剖析</button>
+          <button class="seg-item" data-view="kernel_lab" data-kl-page="diff" data-i18n="nav_kl_diff">单算子 A/B 对比</button>
+          <button class="seg-item" data-view="hardware" data-i18n="nav_hardware">GPU 遥测</button>
         </div>
       </nav>
 

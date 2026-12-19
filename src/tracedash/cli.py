@@ -75,6 +75,31 @@ def build_parser() -> argparse.ArgumentParser:
         nargs=argparse.REMAINDER,
         help="Command to execute (prefix with --, e.g. tracedash launch -- vllm serve ...)",
     )
+
+    kl = sub.add_parser(
+        "kernel-lab",
+        help="Start standalone Single-Kernel Microarch Profiler (Kernel Studio, engine-free).",
+    )
+    kl.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    kl.add_argument("--port", type=int, default=9000, help="Bind port (default: 9000)")
+    kl.add_argument(
+        "--data-dir",
+        type=Path,
+        default=Path.home() / ".tracedash",
+        help="Directory for SQLite database and captured ATT traces",
+    )
+    kl.add_argument(
+        "--att-dir",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Auto-import an existing rocprofv3 ui_output_* ATT directory on startup (repeatable)",
+    )
+    kl.add_argument(
+        "--auth-token",
+        default=None,
+        help="Optional Bearer token protecting mutating endpoints",
+    )
     return parser
 
 
@@ -138,6 +163,23 @@ def main(argv: list[str] | None = None) -> int:
             metrics_interval_s=args.metrics_interval,
             auth_token=args.auth_token,
             initial_instances=initials,
+        )
+        app = create_app(settings)
+        uvicorn.run(app, host=settings.host, port=settings.port)
+        return 0
+
+    if args.command == "kernel-lab":
+        import uvicorn
+
+        from tracedash.server.app import create_app
+
+        settings = Settings(
+            host=args.host,
+            port=args.port,
+            data_dir=args.data_dir,
+            auth_token=args.auth_token,
+            default_workspace="kernel_lab",
+            initial_att_dirs=list(args.att_dir),
         )
         app = create_app(settings)
         uvicorn.run(app, host=settings.host, port=settings.port)
