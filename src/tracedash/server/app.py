@@ -8,11 +8,12 @@ import hashlib
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from tracedash import __version__
@@ -279,6 +280,15 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def no_cache_web_assets(request: Request, call_next: Any) -> Response:
+        response = await call_next(request)
+        p = request.url.path
+        if p == "/" or p.startswith(("/js/", "/css/")):
+            response.headers["Cache-Control"] = "no-store, max-age=0"
+        return response
+
     app.include_router(build_router())
     app.include_router(build_kernel_router())
 

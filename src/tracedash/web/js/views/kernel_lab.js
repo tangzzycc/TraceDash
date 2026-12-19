@@ -8,9 +8,21 @@
  */
 
 import { apiJson } from "../api.js";
-import { disposeChartsIn, escapeHtml, getThemeColors, initChart } from "../charts.js";
+import { disposeChartsIn, escapeHtml, initChart } from "../charts.js";
 import { getLang, t } from "../i18n.js";
 import { KernelWaveCanvas } from "../kernel_wave_canvas.js";
+
+function getChartTheme() {
+  const cs = getComputedStyle(document.documentElement);
+  const v = (k, fb) => cs.getPropertyValue(k).trim() || fb;
+  return {
+    text: v("--text", "#f4f4f6"),
+    label: v("--chart-label", "#9494a4"),
+    axis: v("--chart-axis", "rgba(255,255,255,0.14)"),
+    grid: v("--chart-grid", "rgba(255,255,255,0.07)"),
+    tooltipBg: v("--chart-tooltip-bg", "rgba(18,18,24,0.96)"),
+  };
+}
 
 const KIND_LABELS = {
   matrix: "MATRIX",
@@ -1497,7 +1509,7 @@ export async function mountKernelLab(container, ctx) {
       chEl.innerHTML = `<div class="empty-state">${escapeHtml(t("kl_no_data"))}</div>`;
       return;
     }
-    const c = getThemeColors();
+    const c = getChartTheme();
     const chart = initChart(chEl);
     if (!chart) return;
     chart.setOption({
@@ -1569,7 +1581,7 @@ export async function mountKernelLab(container, ctx) {
       </div>
     `;
 
-    const c = getThemeColors();
+    const c = getChartTheme();
     // Occupancy chart
     const occEl = body.querySelector("#kl-occ-chart");
     const seSeries = Object.entries(ov.occupancy?.by_se || {});
