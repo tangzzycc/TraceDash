@@ -1,5 +1,12 @@
 import { apiJson } from "../api.js";
-import { escapeHtml, initChart, setDualAxisOption, setTimeSeriesOption } from "../charts.js";
+import {
+  disposeChartsIn,
+  escapeHtml,
+  initChart,
+  rangeToMs,
+  setDualAxisOption,
+  setTimeSeriesOption,
+} from "../charts.js";
 import { t } from "../i18n.js";
 
 export async function mountVllmOverview(root, ctx) {
@@ -9,6 +16,10 @@ export async function mountVllmOverview(root, ctx) {
     return { destroy() {} };
   }
 
+  let activeRange = ctx.getRange ? ctx.getRange() : ctx.range;
+  let fetchCtrl = null;
+  let reqSeq = 0;
+
   const modelName = inst.latest_metrics?.models?.[0] || inst.name;
   root.innerHTML = `
     <div class="page-header">
@@ -17,9 +28,14 @@ export async function mountVllmOverview(root, ctx) {
         <div class="page-sub">${escapeHtml(inst.base_url)} · ${escapeHtml(t("ov_model"))}: <span class="mono">${escapeHtml(modelName)}</span></div>
       </div>
       <div class="btn-row">
-        <button id="btn-edit-prof-dir" class="btn btn-secondary btn-xs">${escapeHtml(t("ov_btn_prof_dir"))}</button>
         <button id="btn-goto-profiler" class="btn btn-primary btn-xs">${escapeHtml(t("ov_btn_open_timeline"))}</button>
-        <button id="btn-del-inst" class="btn btn-danger btn-xs">${escapeHtml(t("ov_btn_remove"))}</button>
+        <div class="menu-wrap">
+          <button id="btn-inst-more" class="btn btn-secondary btn-xs">${escapeHtml(t("more_btn"))} ▾</button>
+          <div id="inst-more-menu" class="popover-menu" style="display:none;">
+            <button id="btn-edit-prof-dir" class="popover-item">${escapeHtml(t("ov_btn_prof_dir"))}</button>
+            <button id="btn-del-inst" class="popover-item popover-item-danger">${escapeHtml(t("ov_btn_remove"))}</button>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -36,10 +52,10 @@ export async function mountVllmOverview(root, ctx) {
 
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">${escapeHtml(t("ov_chart_ttft"))}</h3>
-          <span class="card-hint">${escapeHtml(t("ov_chart_ttft_hint"))}</span>
+          <h3 class="card-title">${escapeHtml(t("ov_chart_gpu"))}</h3>
+          <span class="card-hint">${escapeHtml(t("ov_chart_gpu_hint"))}</span>
         </div>
-        <div id="chart-vllm-ttft" class="chart-box"></div>
+        <div id="chart-vllm-gpu" class="chart-box"></div>
       </div>
 
       <div class="card">
@@ -52,10 +68,10 @@ export async function mountVllmOverview(root, ctx) {
 
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">${escapeHtml(t("ov_chart_phase"))}</h3>
-          <span class="card-hint">${escapeHtml(t("ov_chart_phase_hint"))}</span>
+          <h3 class="card-title">${escapeHtml(t("ov_chart_ttft"))}</h3>
+          <span class="card-hint">${escapeHtml(t("ov_chart_ttft_hint"))}</span>
         </div>
-        <div id="chart-vllm-phase" class="chart-box"></div>
+        <div id="chart-vllm-ttft" class="chart-box"></div>
       </div>
 
       <div class="card">
@@ -68,23 +84,35 @@ export async function mountVllmOverview(root, ctx) {
 
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">${escapeHtml(t("ov_chart_gpu"))}</h3>
-          <span class="card-hint">${escapeHtml(t("ov_chart_gpu_hint"))}</span>
+          <h3 class="card-title">${escapeHtml(t("ov_chart_phase"))}</h3>
+          <span class="card-hint">${escapeHtml(t("ov_chart_phase_hint"))}</span>
         </div>
-        <div id="chart-vllm-gpu" class="chart-box"></div>
+        <div id="chart-vllm-phase" class="chart-box"></div>
       </div>
     </div>
   `;
 
   const tpChart = initChart(root.querySelector("#chart-vllm-tp"), "vllm-ops");
-  const ttftChart = initChart(root.querySelector("#chart-vllm-ttft"), "vllm-ops");
-  const itlChart = initChart(root.querySelector("#chart-vllm-itl"), "vllm-ops");
-  const phaseChart = initChart(root.querySelector("#chart-vllm-phase"), "vllm-ops");
-  const schedChart = initChart(root.querySelector("#chart-vllm-sched"), "vllm-ops");
   const gpuChart = initChart(root.querySelector("#chart-vllm-gpu"), "vllm-ops");
+  const itlChart = initChart(root.querySelector("#chart-vllm-itl"), "vllm-ops");
+  const ttftChart = initChart(root.querySelector("#chart-vllm-ttft"), "vllm-ops");
+  const schedChart = initChart(root.querySelector("#chart-vllm-sched"), "vllm-ops");
+  const phaseChart = initChart(root.querySelector("#chart-vllm-phase"), "vllm-ops");
+
+  const moreBtn = root.querySelector("#btn-inst-more");
+  const moreMenu = root.querySelector("#inst-more-menu");
+  const onDocClick = (e) => {
+    if (!moreMenu.contains(e.target) && e.target !== moreBtn) moreMenu.style.display = "none";
+  };
+  moreBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    moreMenu.style.display = moreMenu.style.display === "none" ? "flex" : "none";
+  });
+  document.addEventListener("click", onDocClick);
 
   root.querySelector("#btn-goto-profiler").addEventListener("click", () => ctx.navigate("vllm_profiler"));
   root.querySelector("#btn-edit-prof-dir").addEventListener("click", async () => {
+    moreMenu.style.display = "none";
     const dir = prompt(t("ov_prompt_prof_dir"), inst.profiler_dir || "/tmp/tracedash_traces");
     if (dir === null) return;
     await apiJson(`/api/instances/${encodeURIComponent(inst.id)}`, {
@@ -94,6 +122,7 @@ export async function mountVllmOverview(root, ctx) {
     await ctx.reloadInstances();
   });
   root.querySelector("#btn-del-inst").addEventListener("click", async () => {
+    moreMenu.style.display = "none";
     if (!confirm(`${t("ov_confirm_remove")} "${inst.name}"?`)) return;
     await apiJson(`/api/instances/${encodeURIComponent(inst.id)}`, { method: "DELETE" });
     await ctx.reloadInstances();
@@ -156,12 +185,33 @@ export async function mountVllmOverview(root, ctx) {
   }
 
   async function refresh() {
-    const [mData, hwRows] = await Promise.all([
-      apiJson(`/api/instances/${encodeURIComponent(inst.id)}/metrics?range=${encodeURIComponent(ctx.range)}`),
-      apiJson(`/api/hardware/history?range=${encodeURIComponent(ctx.range)}`),
-    ]);
+    if (fetchCtrl) fetchCtrl.abort();
+    fetchCtrl = new AbortController();
+    const mySeq = ++reqSeq;
+    const reqRange = activeRange;
+
+    let mData;
+    let hwRows;
+    try {
+      [mData, hwRows] = await Promise.all([
+        apiJson(`/api/instances/${encodeURIComponent(inst.id)}/metrics?range=${encodeURIComponent(reqRange)}`, {
+          signal: fetchCtrl.signal,
+        }),
+        apiJson(`/api/hardware/history?range=${encodeURIComponent(reqRange)}`, {
+          signal: fetchCtrl.signal,
+        }),
+      ]);
+    } catch (err) {
+      if (err.name === "AbortError") return;
+      throw err;
+    }
+    if (mySeq !== reqSeq || reqRange !== activeRange) return;
+
     renderKpis(mData.latest);
     const s = mData.series || {};
+    const xMax = Date.now();
+    const xMin = xMax - rangeToMs(reqRange);
+    const bounds = { xMin, xMax };
 
     setTimeSeriesOption(
       tpChart,
@@ -169,7 +219,8 @@ export async function mountVllmOverview(root, ctx) {
         { name: t("series_gen_tps"), color: "#38bdf8", area: true, data: s.gen_tok_s || [] },
         { name: t("series_prompt_tps"), color: "#a78bfa", data: s.prompt_tok_s || [] },
       ],
-      ""
+      "",
+      bounds
     );
 
     setTimeSeriesOption(
@@ -177,9 +228,10 @@ export async function mountVllmOverview(root, ctx) {
       [
         { name: "TTFT P50", color: "#34d399", data: s.ttft_ms_p50 || [] },
         { name: "TTFT Mean", color: "#38bdf8", data: s.ttft_ms_mean || [] },
-        { name: "TTFT P99", color: "#fb7185", data: s.ttft_ms_p99 || [] },
+        { name: "TTFT P99", color: "#fb7185", dashed: true, data: s.ttft_ms_p99 || [] },
       ],
-      "ms"
+      "ms",
+      bounds
     );
 
     setTimeSeriesOption(
@@ -187,9 +239,10 @@ export async function mountVllmOverview(root, ctx) {
       [
         { name: t("series_decode_p50"), color: "#34d399", area: true, data: seriesMsToTokS(s.itl_ms_p50) },
         { name: t("series_decode_mean"), color: "#38bdf8", data: seriesMsToTokS(s.tpot_ms_mean) },
-        { name: t("series_decode_p99"), color: "#fbbf24", data: seriesMsToTokS(s.itl_ms_p99) },
+        { name: t("series_decode_p99"), color: "#fbbf24", dashed: true, data: seriesMsToTokS(s.itl_ms_p99) },
       ],
-      " tok/s"
+      " tok/s",
+      bounds
     );
 
     setTimeSeriesOption(
@@ -199,7 +252,8 @@ export async function mountVllmOverview(root, ctx) {
         { name: "Prefill", color: "#fbbf24", stack: "phase", area: true, data: s.prefill_ms_mean || [] },
         { name: "Decode", color: "#34d399", stack: "phase", area: true, data: s.decode_ms_mean || [] },
       ],
-      "ms"
+      "ms",
+      bounds
     );
 
     setDualAxisOption(
@@ -211,27 +265,33 @@ export async function mountVllmOverview(root, ctx) {
       [{ name: "KV Cache %", color: "#fbbf24", dashed: true, data: s.kv_cache_usage_pct || [] }],
       "",
       "%",
-      { rightMax: 100 }
+      { rightMax: 100, ...bounds }
     );
 
     const gpus = hwRows.filter((r) => r.kind === "gpu");
+    const rightMemSeries = [
+      {
+        name: "VRAM (GiB)",
+        color: "#38bdf8",
+        dashed: true,
+        data: gpus.map((r) => [r.timestamp_ms, +((r.mem_used_bytes || 0) / 1024 ** 3).toFixed(2)]),
+      },
+    ];
+    if (gpus.some((r) => r.gtt_total_bytes)) {
+      rightMemSeries.push({
+        name: "GTT (GiB)",
+        color: "#a78bfa",
+        dashed: true,
+        data: gpus.map((r) => [r.timestamp_ms, +((r.gtt_used_bytes || 0) / 1024 ** 3).toFixed(2)]),
+      });
+    }
     setDualAxisOption(
       gpuChart,
-      [{ name: t("series_gpu_util"), color: "#34d399", area: true, data: gpus.map((r) => [r.timestamp_ms, r.util_compute_pct]) }],
-      [
-        {
-          name: t("series_gpu_mem"),
-          color: "#38bdf8",
-          dashed: true,
-          data: gpus.map((r) => [
-            r.timestamp_ms,
-            +(((r.mem_used_bytes || 0) + (r.gtt_used_bytes || 0)) / 1024 ** 3).toFixed(2),
-          ]),
-        },
-      ],
+      [{ name: "GPU Busy %", color: "#34d399", area: true, data: gpus.map((r) => [r.timestamp_ms, r.util_compute_pct]) }],
+      rightMemSeries,
       "%",
       " GiB",
-      { leftMax: 100 }
+      { leftMax: 100, ...bounds }
     );
   }
 
@@ -242,7 +302,8 @@ export async function mountVllmOverview(root, ctx) {
       const snap = frame.instances?.[inst.id];
       if (snap) renderKpis(snap);
     },
-    onRangeChange() {
+    onRangeChange(nextRange) {
+      activeRange = nextRange || (ctx.getRange ? ctx.getRange() : activeRange);
       refresh().catch(() => {});
     },
     onThemeChange() {
@@ -250,6 +311,9 @@ export async function mountVllmOverview(root, ctx) {
     },
     destroy() {
       clearInterval(timer);
+      if (fetchCtrl) fetchCtrl.abort();
+      document.removeEventListener("click", onDocClick);
+      disposeChartsIn(root);
     },
   };
 }

@@ -18,7 +18,9 @@ const state = {
   latestHardware: [],
   latestAlerts: [],
   dismissedAlertsKey: "",
+  showOtherAlerts: false,
   wsStatus: "connecting",
+  drafts: {},
 };
 
 const viewContainer = document.querySelector("#view-container");
@@ -29,6 +31,8 @@ const alertBarEl = document.querySelector("#alert-bar");
 const wsDotEl = document.querySelector("#ws-dot");
 const wsLabelEl = document.querySelector("#ws-label");
 const rangeSelect = document.querySelector("#range-select");
+const btnSettings = document.querySelector("#btn-settings");
+const settingsMenu = document.querySelector("#settings-menu");
 const btnTheme = document.querySelector("#btn-theme");
 const themeLabelEl = document.querySelector("#theme-label");
 const btnLang = document.querySelector("#btn-lang");
@@ -36,6 +40,11 @@ const modalEl = document.querySelector("#modal-add");
 
 function selectedInstance() {
   return state.instances.find((i) => i.id === state.selectedInstanceId) || null;
+}
+
+function instanceLabelById(id) {
+  const found = state.instances.find((i) => i.id === id);
+  return found ? found.name : id;
 }
 
 function applyStaticTranslations() {
@@ -47,7 +56,7 @@ function applyStaticTranslations() {
   themeLabelEl.textContent = t(themeKey);
   btnTheme.title = t("theme_title");
   btnLang.title = t("lang_title");
-  btnLang.textContent = getLang() === "zh" ? "EN" : "中文";
+  btnLang.textContent = getLang() === "zh" ? "Switch to EN" : "切换为中文";
   document.querySelector("#btn-add-instance").title = t("btn_add_server");
   renderWsStatus();
   renderInstancePicker();
@@ -82,6 +91,10 @@ function renderInstancePicker() {
   document.querySelectorAll(".seg-item[data-view]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.view === state.view);
   });
+
+  // Show time-range dropdown ONLY on live time-series views (Overview & Hardware)
+  const showRange = state.view === "vllm_overview" || state.view === "hardware";
+  rangeSelect.style.display = showRange ? "inline-flex" : "none";
 }
 
 function renderHardwareStrip(devices) {
@@ -92,24 +105,25 @@ function renderHardwareStrip(devices) {
     return;
   }
   const gpu = gpus[0];
-  const memUsed = gpu.gtt_total_bytes
-    ? (gpu.mem_used_bytes || 0) + (gpu.gtt_used_bytes || 0)
-    : gpu.mem_used_bytes || 0;
-  const memTot = gpu.gtt_total_bytes
-    ? (gpu.mem_total_bytes || 0) + (gpu.gtt_total_bytes || 0)
-    : gpu.mem_total_bytes || 0;
+  const shortName = gpu.extra?.gfx_arch || gpu.name.replace(/\s*\(card\d+\)/i, "");
+  const vramUsed = gpu.mem_used_bytes != null ? `${(gpu.mem_used_bytes / 1024 ** 3).toFixed(1)}` : "—";
+  const vramTot = gpu.mem_total_bytes != null ? `${(gpu.mem_total_bytes / 1024 ** 3).toFixed(0)}G` : "—";
+  const gttUsed = gpu.gtt_used_bytes != null ? `${(gpu.gtt_used_bytes / 1024 ** 3).toFixed(1)}G` : null;
 
   const parts = [
-    `<span class="hw-metric"><span class="dot dot-cyan"></span><strong>${escapeHtml(gpu.name.replace(/\s*\(card\d+\)/i, ""))}</strong></span>`,
+    `<span class="hw-metric"><span class="dot dot-cyan"></span><strong>${escapeHtml(shortName)}</strong></span>`,
     `<span class="hw-sep"></span>`,
-    `<span class="hw-metric"><span class="lbl">${escapeHtml(t("hw_util"))}</span><strong>${gpu.util_compute_pct != null ? `${gpu.util_compute_pct.toFixed(0)}%` : "—"}</strong></span>`,
-    `<span class="hw-metric"><span class="lbl">${escapeHtml(t("hw_mem"))}</span><strong>${fmtGiB(memUsed)} / ${fmtGiB(memTot)}</strong></span>`,
+    `<span class="hw-metric"><span class="lbl">Busy</span><strong>${gpu.util_compute_pct != null ? `${gpu.util_compute_pct.toFixed(0)}%` : "—"}</strong></span>`,
+    `<span class="hw-metric"><span class="lbl">VRAM</span><strong>${vramUsed}/${vramTot}</strong></span>`,
   ];
+  if (gttUsed) {
+    parts.push(`<span class="hw-metric"><span class="lbl">GTT</span><strong>${gttUsed}</strong></span>`);
+  }
   if (gpu.power_w != null) {
-    parts.push(`<span class="hw-metric hw-optional"><span class="lbl">${escapeHtml(t("hw_power"))}</span><strong>${gpu.power_w.toFixed(0)} W</strong></span>`);
+    parts.push(`<span class="hw-metric hw-optional"><span class="lbl">${escapeHtml(gpu.extra?.power_label || "PPT")}</span><strong>${gpu.power_w.toFixed(0)}W</strong></span>`);
   }
   if (gpu.temp_c != null) {
-    parts.push(`<span class="hw-metric hw-optional"><span class="lbl">${escapeHtml(t("hw_temp"))}</span><strong>${gpu.temp_c.toFixed(0)} °C</strong></span>`);
+    parts.push(`<span class="hw-metric hw-optional"><span class="lbl">${escapeHtml(gpu.extra?.temp_label || "Temp")}</span><strong>${gpu.temp_c.toFixed(0)}°C</strong></span>`);
   }
   hwStripEl.innerHTML = parts.join("");
 }
@@ -121,15 +135,41 @@ function renderAlerts(alerts) {
     alertBarEl.style.display = "none";
     return;
   }
+
+  const curId = state.selectedInstanceId;
+  const localAndHost = [];
+  const otherInst = [];
+  for (const a of state.latestAlerts) {
+    const srcInst = (a.source || "").split(":")[0];
+    if (a.source === "host:0" || a.source.startsWith("rocm:") || a.source.startsWith("cuda:")) {
+      localAndHost.push({ ...a, scopeLabel: t("host_alert_tag") });
+    } else if (!curId || srcInst === curId) {
+      localAndHost.push({ ...a, scopeLabel: instanceLabelById(srcInst) });
+    } else {
+      otherInst.push({ ...a, scopeLabel: instanceLabelById(srcInst) });
+    }
+  }
+
   alertBarEl.style.display = "flex";
+  const shown = state.showOtherAlerts ? [...localAndHost, ...otherInst] : localAndHost;
+  const itemsHtml = shown
+    .map(
+      (a) =>
+        `<span><strong class="mono">[${escapeHtml(a.scopeLabel)} · ${escapeHtml(a.code)}]</strong> ${escapeHtml(localizeAlert(a))}</span>`
+    )
+    .join("");
+  const otherPill = otherInst.length
+    ? `<button id="btn-toggle-other-alerts" class="btn btn-secondary btn-xs">${escapeHtml(t("other_alerts_prefix"))} ${otherInst.length} ${escapeHtml(t("other_alerts_suffix"))} ${state.showOtherAlerts ? "▴" : "▾"}</button>`
+    : "";
+
   alertBarEl.innerHTML = `
-    <div class="alert-strip-items">
-      ${state.latestAlerts
-        .map((a) => `<span><strong class="mono">[${escapeHtml(a.code)}]</strong> ${escapeHtml(localizeAlert(a))}</span>`)
-        .join("")}
-    </div>
+    <div class="alert-strip-items">${itemsHtml || ""}${otherPill}</div>
     <button class="alert-dismiss" id="btn-dismiss-alert" title="关闭">&times;</button>
   `;
+  alertBarEl.querySelector("#btn-toggle-other-alerts")?.addEventListener("click", () => {
+    state.showOtherAlerts = !state.showOtherAlerts;
+    renderAlerts(state.latestAlerts);
+  });
   alertBarEl.querySelector("#btn-dismiss-alert")?.addEventListener("click", () => {
     state.dismissedAlertsKey = key;
     alertBarEl.style.display = "none";
@@ -142,11 +182,16 @@ async function navigate(viewName, viewOpts = {}) {
   }
   state.view = viewName;
   renderInstancePicker();
+  renderAlerts(state.latestAlerts);
 
   const curInst = selectedInstance();
   const isOmni = curInst?.engine_type === "vllm_omni";
   const ctx = {
-    range: state.range,
+    get range() {
+      return state.range;
+    },
+    getRange: () => state.range,
+    drafts: state.drafts,
     instance: curInst,
     navigate,
     reloadInstances,
@@ -205,6 +250,19 @@ rangeSelect.addEventListener("change", () => {
   }
 });
 
+btnSettings.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const open = settingsMenu.style.display === "none";
+  settingsMenu.style.display = open ? "flex" : "none";
+  btnSettings.setAttribute("aria-expanded", String(open));
+});
+document.addEventListener("click", (e) => {
+  if (!settingsMenu.contains(e.target) && e.target !== btnSettings) {
+    settingsMenu.style.display = "none";
+    btnSettings.setAttribute("aria-expanded", "false");
+  }
+});
+
 btnTheme.addEventListener("click", () => {
   cycleTheme();
   applyStaticTranslations();
@@ -218,13 +276,20 @@ btnTheme.addEventListener("click", () => {
 btnLang.addEventListener("click", () => {
   toggleLang();
   applyStaticTranslations();
+  settingsMenu.style.display = "none";
   navigate(state.view);
 });
 
-function toggleModal(open) {
+let lastModalTrigger = null;
+function toggleModal(open, trigger = null) {
+  if (open && trigger) lastModalTrigger = trigger;
   modalEl.style.display = open ? "flex" : "none";
+  if (!open && lastModalTrigger) {
+    lastModalTrigger.focus();
+    lastModalTrigger = null;
+  }
 }
-document.querySelector("#btn-add-instance").addEventListener("click", () => toggleModal(true));
+document.querySelector("#btn-add-instance").addEventListener("click", (e) => toggleModal(true, e.currentTarget));
 document.querySelector("#btn-close-modal").addEventListener("click", () => toggleModal(false));
 document.querySelector("#btn-cancel-modal").addEventListener("click", () => toggleModal(false));
 

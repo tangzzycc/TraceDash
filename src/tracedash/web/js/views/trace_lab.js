@@ -1,5 +1,5 @@
 import { apiJson, apiUpload } from "../api.js";
-import { escapeHtml, initChart, resizeChart, setCategoryBarOption } from "../charts.js";
+import { disposeChartsIn, escapeHtml, initChart, resizeChart, setCategoryBarOption } from "../charts.js";
 import { t } from "../i18n.js";
 import { CATEGORY_COLORS, TraceTimelineViewer } from "../timeline.js";
 
@@ -35,8 +35,9 @@ export async function mountTraceLab(root) {
             <label><span>${escapeHtml(t("lab_cand"))}</span><select id="diff-b"></select></label>
           </div>
           <div class="btn-row">
-            <button id="btn-run-diff" class="btn btn-accent btn-xs">${escapeHtml(t("lab_btn_diff"))}</button>
+            <button id="btn-run-diff" class="btn btn-accent btn-xs" disabled>${escapeHtml(t("lab_btn_diff"))}</button>
             <button id="btn-copy-md" class="btn btn-secondary btn-xs" disabled>${escapeHtml(t("lab_btn_copy_md"))}</button>
+            <span id="diff-hint" class="muted" style="font-size:11.5px;"></span>
           </div>
         </div>
       </div>
@@ -136,6 +137,8 @@ export async function mountTraceLab(root) {
     const runs = (await apiJson("/api/profiles?limit=50")).filter((r) => r.analysis);
     const selA = root.querySelector("#diff-a");
     const selB = root.querySelector("#diff-b");
+    const diffBtn = root.querySelector("#btn-run-diff");
+    const diffHint = root.querySelector("#diff-hint");
     const opts = runs
       .map(
         (r) =>
@@ -148,6 +151,15 @@ export async function mountTraceLab(root) {
       selA.selectedIndex = 1;
       selB.selectedIndex = 0;
     }
+
+    const syncDiffGuard = () => {
+      const ok = runs.length >= 2 && selA.value && selB.value && selA.value !== selB.value;
+      diffBtn.disabled = !ok;
+      diffHint.textContent = ok ? "" : t("lab_need_two_distinct");
+    };
+    selA.onchange = syncDiffGuard;
+    selB.onchange = syncDiffGuard;
+    syncDiffGuard();
 
     const listEl = root.querySelector("#lab-list");
     if (!runs.length) {
@@ -216,7 +228,7 @@ export async function mountTraceLab(root) {
   root.querySelector("#btn-run-diff").addEventListener("click", async () => {
     const a = root.querySelector("#diff-a").value;
     const b = root.querySelector("#diff-b").value;
-    if (!a || !b) return;
+    if (!a || !b || a === b) return;
     const d = await apiJson("/api/profiles/diff", {
       method: "POST",
       body: JSON.stringify({ baseline_profile_id: a, candidate_profile_id: b }),
@@ -224,28 +236,40 @@ export async function mountTraceLab(root) {
     lastMarkdown = d.markdown_table;
     root.querySelector("#btn-copy-md").disabled = false;
     root.querySelector("#diff-result-card").style.display = "flex";
+    const spColor = (x) => (x == null ? "var(--text)" : x >= 1.0 ? "var(--green)" : "var(--red)");
+    const e2eCard =
+      d.client_e2e_speedup != null
+        ? `<div class="kpi-card"><div class="kpi-label">Client E2E Speedup</div><div class="kpi-value" style="color:${spColor(d.client_e2e_speedup)};">${d.client_e2e_speedup.toFixed(2)}x</div><div class="kpi-sub">${d.client_e2e_baseline_ms} → ${d.client_e2e_candidate_ms} ms</div></div>`
+        : `<div class="kpi-card"><div class="kpi-label">${escapeHtml(t("lab_base"))} → ${escapeHtml(t("lab_cand"))}</div><div class="kpi-value" style="font-size:12.5px;">${escapeHtml(d.baseline_file)}</div><div class="kpi-sub">→ ${escapeHtml(d.candidate_file)}</div></div>`;
+
     root.querySelector("#diff-kpis").innerHTML = `
-      <div class="kpi-card"><div class="kpi-label">${escapeHtml(t("lab_gpu_speedup"))}</div><div class="kpi-value" style="color:var(--green);">${d.gpu_busy_speedup ? `${d.gpu_busy_speedup.toFixed(2)}x` : "n/a"}</div><div class="kpi-sub">${d.gpu_busy_baseline_ms} → ${d.gpu_busy_candidate_ms} ms</div></div>
-      <div class="kpi-card"><div class="kpi-label">${escapeHtml(t("lab_span_speedup"))}</div><div class="kpi-value">${d.trace_span_speedup ? `${d.trace_span_speedup.toFixed(2)}x` : "n/a"}</div><div class="kpi-sub">${escapeHtml(t("lab_active_delta"))}: ${d.gpu_active_pct_delta >= 0 ? "+" : ""}${d.gpu_active_pct_delta} pp</div></div>
-      <div class="kpi-card"><div class="kpi-label">${escapeHtml(t("lab_base"))}</div><div class="kpi-value" style="font-size:13px;">${escapeHtml(d.baseline_file)}</div></div>
-      <div class="kpi-card"><div class="kpi-label">${escapeHtml(t("lab_cand"))}</div><div class="kpi-value" style="font-size:13px;">${escapeHtml(d.candidate_file)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">${escapeHtml(t("lab_gpu_speedup"))}</div><div class="kpi-value" style="color:${spColor(d.gpu_busy_speedup)};">${d.gpu_busy_speedup ? `${d.gpu_busy_speedup.toFixed(2)}x` : "n/a"}</div><div class="kpi-sub">${d.gpu_busy_baseline_ms} → ${d.gpu_busy_candidate_ms} ms (${d.gpu_busy_delta_ms >= 0 ? "+" : ""}${d.gpu_busy_delta_ms} ms)</div></div>
+      <div class="kpi-card"><div class="kpi-label">${escapeHtml(t("lab_span_speedup"))}</div><div class="kpi-value" style="color:${spColor(d.gpu_span_speedup)};">${d.gpu_span_speedup ? `${d.gpu_span_speedup.toFixed(2)}x` : "n/a"}</div><div class="kpi-sub">${escapeHtml(t("lab_active_delta"))}: ${d.gpu_active_pct_delta >= 0 ? "+" : ""}${d.gpu_active_pct_delta} pp</div></div>
+      ${e2eCard}
+      <div class="kpi-card"><div class="kpi-label">Decomposition Formula</div><div class="kpi-sub" style="white-space:normal;">${escapeHtml(d.decomposition_note || "")}</div></div>
     `;
     root.querySelector("#diff-md").textContent = d.markdown_table;
     root.querySelector("#diff-kernels").innerHTML = `
       <table>
         <thead><tr>
           <th>${escapeHtml(t("lab_col_changed"))}</th>
+          <th class="num">${escapeHtml(t("lab_col_calls_ab"))}</th>
           <th class="num">${escapeHtml(t("lab_col_base_ms"))}</th>
           <th class="num">${escapeHtml(t("lab_col_cand_ms"))}</th>
+          <th class="num">${escapeHtml(t("lab_col_count_delta"))}</th>
+          <th class="num">${escapeHtml(t("lab_col_per_call_delta"))}</th>
           <th class="num">${escapeHtml(t("lab_col_delta"))}</th>
         </tr></thead>
         <tbody>
           ${d.top_kernel_diffs
             .map(
               (k) => `<tr>
-                <td class="mono">${escapeHtml(k.name)}</td>
+                <td class="mono">${escapeHtml(k.name)} ${k.status && k.status !== "changed" ? `<span class="badge">${escapeHtml(k.status)}</span>` : ""}</td>
+                <td class="num muted">${k.baseline_count ?? "—"} → ${k.candidate_count ?? "—"}</td>
                 <td class="num">${k.baseline_ms.toFixed(2)}</td>
                 <td class="num">${k.candidate_ms.toFixed(2)}</td>
+                <td class="num">${k.count_delta_ms != null ? `${k.count_delta_ms >= 0 ? "+" : ""}${k.count_delta_ms.toFixed(2)}` : "—"}</td>
+                <td class="num">${k.per_call_delta_ms != null ? `${k.per_call_delta_ms >= 0 ? "+" : ""}${k.per_call_delta_ms.toFixed(2)}` : "—"}</td>
                 <td class="num" style="color:${k.delta_ms <= 0 ? "var(--green)" : "var(--red)"};">${k.delta_ms >= 0 ? "+" : ""}${k.delta_ms.toFixed(2)}</td>
               </tr>`
             )
@@ -268,6 +292,7 @@ export async function mountTraceLab(root) {
     },
     destroy() {
       if (viewer) viewer.destroy();
+      disposeChartsIn(root);
     },
   };
 }

@@ -1,5 +1,12 @@
 import { apiJson, streamSsePost } from "../api.js";
-import { escapeHtml, initChart, resizeChart, setBarOption, setCategoryBarOption } from "../charts.js";
+import {
+  disposeChartsIn,
+  escapeHtml,
+  initChart,
+  resizeChart,
+  setBarOption,
+  setCategoryBarOption,
+} from "../charts.js";
 import { getLang, t } from "../i18n.js";
 import { openTraceInPerfetto } from "../perfetto.js";
 import { CATEGORY_COLORS, TraceTimelineViewer } from "../timeline.js";
@@ -11,6 +18,9 @@ export async function mountOmniProfiler(root, ctx) {
     return { destroy() {} };
   }
 
+  const draftKey = `omni_prof_${inst.id}`;
+  const draft = ctx.drafts?.[draftKey] || {};
+
   let models = inst.latest_metrics?.models || [];
   try {
     const h = await apiJson(`/api/instances/${encodeURIComponent(inst.id)}/health`);
@@ -18,29 +28,40 @@ export async function mountOmniProfiler(root, ctx) {
   } catch {
     /* ignore */
   }
-  const defaultModel = models[0] || "";
-  const detectedStages = (inst.latest_metrics?.extras?.stages || [])
+  const defaultModel = draft.model ?? models[0] ?? "";
+  // Never fabricate stages [0, 1, 2]; show only stages detected from real telemetry.
+  const stageCandidates = (inst.latest_metrics?.extras?.stages || [])
     .map((s) => Number(s.stage))
     .filter((n) => Number.isFinite(n));
-  const stageCandidates = detectedStages.length ? detectedStages : [0, 1, 2];
-  const selectedStages = new Set(ctx.initialStages || []);
+  const selectedStages = new Set(ctx.initialStages || draft.stages || []);
 
-  const defaultKind = (inst.latest_metrics?.extras?.active_modalities || []).includes("diffusion")
-    ? "image"
-    : (inst.latest_metrics?.extras?.active_modalities || []).includes("audio")
-    ? "speech"
-    : "chat";
+  const defaultKind =
+    draft.request_kind ||
+    ((inst.latest_metrics?.extras?.active_modalities || []).includes("diffusion")
+      ? "image"
+      : (inst.latest_metrics?.extras?.active_modalities || []).includes("audio")
+      ? "speech"
+      : "chat");
+  const defaultPrompt = draft.prompt ?? t("prof_default_prompt");
+  const defaultMode = draft.mode ?? "live_window";
+  const defaultVoice = draft.voice ?? "Vivian";
+  const defaultImgSize = draft.image_size ?? "512x512";
+  const defaultSteps = draft.num_inference_steps ?? 8;
+  const defaultMaxTok = draft.max_tokens ?? 32;
 
   root.innerHTML = `
     <div class="page-header">
       <div>
         <h1 class="page-title">${escapeHtml(t("omni_prof_title"))} · ${escapeHtml(inst.name)}</h1>
-        <div class="page-sub">${escapeHtml(t("omni_prof_sub"))}</div>
+        <div id="prof-loaded-meta" class="page-sub">${escapeHtml(t("omni_prof_sub"))}</div>
       </div>
-      <div id="prof-history-bar" class="history-pills"></div>
+      <div class="btn-row">
+        <div id="prof-history-bar" class="history-pills"></div>
+        <button id="btn-toggle-capture" class="btn btn-primary btn-xs">${escapeHtml(t("prof_new_capture"))}</button>
+      </div>
     </div>
 
-    <div class="card">
+    <div id="capture-card" class="card">
       <form id="omni-prof-form" class="form-stack">
         <div class="control-bar">
           <label class="field">
@@ -53,7 +74,7 @@ export async function mountOmniProfiler(root, ctx) {
           </label>
           <label class="field">
             <span>${escapeHtml(t("prof_prompt"))}</span>
-            <input type="text" name="prompt" value="${escapeHtml(t("prof_default_prompt"))}" required />
+            <input type="text" name="prompt" value="${escapeHtml(defaultPrompt)}" required />
           </label>
           <label class="field">
             <span>${escapeHtml(t("prof_model"))}</span>
@@ -62,8 +83,8 @@ export async function mountOmniProfiler(root, ctx) {
           <label class="field">
             <span>${escapeHtml(t("prof_mode"))}</span>
             <select name="mode">
-              <option value="live_window">${escapeHtml(t("prof_mode_live"))}</option>
-              <option value="isolated">${escapeHtml(t("prof_mode_isolated"))}</option>
+              <option value="live_window" ${defaultMode === "live_window" ? "selected" : ""}>${escapeHtml(t("prof_mode_live"))}</option>
+              <option value="isolated" ${defaultMode === "isolated" ? "selected" : ""}>${escapeHtml(t("prof_mode_isolated"))}</option>
             </select>
           </label>
           <div class="btn-row">
@@ -87,19 +108,19 @@ export async function mountOmniProfiler(root, ctx) {
           <div id="extra-kind-fields" class="btn-row">
             <label class="field field-speech" style="display:${defaultKind === "speech" ? "flex" : "none"}; flex-direction:row; align-items:center; gap:6px;">
               <span>${escapeHtml(t("omni_voice"))}</span>
-              <input type="text" name="voice" value="Vivian" style="width:110px; padding:4px 8px;" />
+              <input type="text" name="voice" value="${escapeHtml(defaultVoice)}" style="width:110px; padding:4px 8px;" />
             </label>
             <label class="field field-image" style="display:${defaultKind === "image" ? "flex" : "none"}; flex-direction:row; align-items:center; gap:6px;">
               <span>${escapeHtml(t("omni_img_size"))}</span>
-              <input type="text" name="image_size" value="512x512" style="width:92px; padding:4px 8px;" />
+              <input type="text" name="image_size" value="${escapeHtml(defaultImgSize)}" style="width:92px; padding:4px 8px;" />
             </label>
             <label class="field field-image" style="display:${defaultKind === "image" ? "flex" : "none"}; flex-direction:row; align-items:center; gap:6px;">
               <span>${escapeHtml(t("omni_diff_steps"))}</span>
-              <input type="number" name="num_inference_steps" value="8" min="1" max="100" style="width:72px; padding:4px 8px;" />
+              <input type="number" name="num_inference_steps" value="${escapeHtml(defaultSteps)}" min="1" max="100" style="width:72px; padding:4px 8px;" />
             </label>
             <label class="field field-chat" style="display:${defaultKind === "chat" ? "flex" : "none"}; flex-direction:row; align-items:center; gap:6px;">
               <span>${escapeHtml(t("prof_max_tokens"))}</span>
-              <input type="number" name="max_tokens" value="32" min="1" max="1024" style="width:74px; padding:4px 8px;" />
+              <input type="number" name="max_tokens" value="${escapeHtml(defaultMaxTok)}" min="1" max="1024" style="width:74px; padding:4px 8px;" />
             </label>
           </div>
         </div>
@@ -114,74 +135,95 @@ export async function mountOmniProfiler(root, ctx) {
     <div id="stage-files-bar" class="history-pills" style="display:none;"></div>
     <div id="timeline-mount"></div>
 
-    <div id="details-section" style="display:none; flex-direction:column; gap:16px;">
-      <div id="analysis-kpis" class="kpi-grid-4"></div>
-
-      <div class="grid-breakdown">
-        <div class="card">
-          <div class="card-header">
-            <h3 class="card-title">${escapeHtml(t("prof_card_breakdown"))}</h3>
-            <div id="raw-actions" class="btn-row"></div>
-          </div>
-          <div id="chart-cat-bar" class="chart-box-tall"></div>
-        </div>
-
-        <div id="media-card" class="card">
-          <div class="card-header">
-            <h3 class="card-title">${escapeHtml(t("omni_media_card"))}</h3>
-            <span id="media-hint" class="card-hint"></span>
-          </div>
-          <div id="media-preview" class="omni-media-preview"></div>
-          <div id="chart-itl" class="chart-box-sm" style="display:none;"></div>
-        </div>
-      </div>
-
+    <div id="details-section" style="display:none; flex-direction:column; gap:12px;">
       <div class="card">
         <div class="card-header">
           <div class="tabs">
             <button class="tab-btn active" data-tab="kernels">${escapeHtml(t("prof_tab_kernels"))}</button>
             <button class="tab-btn" data-tab="operators">${escapeHtml(t("prof_tab_ops"))}</button>
             <button class="tab-btn" data-tab="gaps">${escapeHtml(t("prof_tab_gaps"))}</button>
+            <button class="tab-btn" data-tab="breakdown">${escapeHtml(t("tab_breakdown"))}</button>
+            <button class="tab-btn" data-tab="output">${escapeHtml(t("tab_output"))}</button>
           </div>
-          <span class="card-hint">${escapeHtml(t("prof_table_hint"))}</span>
+          <div id="raw-actions" class="btn-row"></div>
         </div>
         <div id="analysis-table" class="table-wrap"></div>
+        <div id="panel-breakdown" style="display:none;">
+          <div id="chart-cat-bar" class="chart-box-tall"></div>
+        </div>
+        <div id="panel-output" style="display:none; flex-direction:column; gap:10px;">
+          <div id="media-preview" class="omni-media-preview"></div>
+          <div id="chart-itl" class="chart-box-sm" style="display:none;"></div>
+        </div>
       </div>
+
+      <div id="analysis-kpis" class="kpi-grid-4"></div>
     </div>
   `;
 
   const statusEl = root.querySelector("#prof-status");
+  const loadedMetaEl = root.querySelector("#prof-loaded-meta");
   const badgesEl = root.querySelector("#req-badges");
+  const captureCard = root.querySelector("#capture-card");
+  const toggleCaptureBtn = root.querySelector("#btn-toggle-capture");
   const stageFilesBar = root.querySelector("#stage-files-bar");
   const timelineMount = root.querySelector("#timeline-mount");
   const detailsSection = root.querySelector("#details-section");
+  const tablePanel = root.querySelector("#analysis-table");
+  const breakdownPanel = root.querySelector("#panel-breakdown");
+  const outputPanel = root.querySelector("#panel-output");
   const mediaPreviewEl = root.querySelector("#media-preview");
-  const mediaHintEl = root.querySelector("#media-hint");
   const itlEl = root.querySelector("#chart-itl");
+  const form = root.querySelector("#omni-prof-form");
+
+  const saveDraft = () => {
+    if (!ctx.drafts) return;
+    const fd = new FormData(form);
+    ctx.drafts[draftKey] = {
+      request_kind: String(fd.get("request_kind") || "chat"),
+      prompt: String(fd.get("prompt") || ""),
+      model: String(fd.get("model") || ""),
+      mode: String(fd.get("mode") || "live_window"),
+      voice: String(fd.get("voice") || "Vivian"),
+      image_size: String(fd.get("image_size") || "512x512"),
+      num_inference_steps: Number(fd.get("num_inference_steps") || 8),
+      max_tokens: Number(fd.get("max_tokens") || 32),
+      stages: Array.from(selectedStages),
+    };
+  };
+  form.addEventListener("input", saveDraft);
+  form.addEventListener("change", saveDraft);
+
+  function setCaptureVisible(show) {
+    captureCard.style.display = show ? "flex" : "none";
+    toggleCaptureBtn.textContent = show ? t("prof_close_form") : t("prof_new_capture");
+  }
+  toggleCaptureBtn.addEventListener("click", () => {
+    setCaptureVisible(captureCard.style.display === "none");
+  });
 
   let catChart = null;
   let itlChart = null;
   let activeProfile = null;
-  let activeFile = null;
+  let activeArtifactId = null;
+  let lastRequestMetrics = null;
   let timelineViewer = null;
   let activeTab = "kernels";
 
-  // Toggle modality-specific form inputs
   const reqKindSel = root.querySelector("#sel-req-kind");
   reqKindSel.addEventListener("change", () => {
     const k = reqKindSel.value;
     root.querySelectorAll(".field-chat").forEach((el) => (el.style.display = k === "chat" ? "flex" : "none"));
     root.querySelectorAll(".field-speech").forEach((el) => (el.style.display = k === "speech" ? "flex" : "none"));
     root.querySelectorAll(".field-image").forEach((el) => (el.style.display = k === "image" ? "flex" : "none"));
+    saveDraft();
   });
 
-  // Stage multi-select chip toggle
   root.querySelectorAll("#stage-selector .stage-chip").forEach((chip) => {
     chip.addEventListener("click", () => {
       const val = chip.dataset.stage;
-      if (val === "all") {
-        selectedStages.clear();
-      } else {
+      if (val === "all") selectedStages.clear();
+      else {
         const num = Number(val);
         if (selectedStages.has(num)) selectedStages.delete(num);
         else selectedStages.add(num);
@@ -190,14 +232,15 @@ export async function mountOmniProfiler(root, ctx) {
         if (c.dataset.stage === "all") c.classList.toggle("active", selectedStages.size === 0);
         else c.classList.toggle("active", selectedStages.has(Number(c.dataset.stage)));
       });
+      saveDraft();
     });
   });
 
   function renderRequestResult(rm) {
+    lastRequestMetrics = rm || null;
     if (!rm) {
       badgesEl.innerHTML = "";
       mediaPreviewEl.innerHTML = `<div class="muted">${escapeHtml(t("diag_tip_body"))}</div>`;
-      mediaHintEl.textContent = "";
       itlEl.style.display = "none";
       return;
     }
@@ -209,7 +252,6 @@ export async function mountOmniProfiler(root, ctx) {
         <span class="badge ${rtfCls}">RTF ${rm.audio_rtf ?? "—"}</span>
         <span class="badge badge-amber">Dur ${rm.audio_duration_s ?? "—"} s · E2E ${rm.e2e_ms} ms</span>
       `;
-      mediaHintEl.textContent = `${rm.audio_bytes ? `${(rm.audio_bytes / 1024).toFixed(1)} KB` : ""}`;
       mediaPreviewEl.innerHTML = rm.media_base64
         ? `<audio controls src="data:${escapeHtml(rm.media_mime || "audio/wav")};base64,${rm.media_base64}"></audio>
            <div class="diag-item"><span class="diag-item-lbl">Audio TTFP / Duration / RTF</span><span class="diag-item-val">${rm.ttft_ms ?? "—"} ms · ${rm.audio_duration_s ?? "—"} s · RTF ${rm.audio_rtf ?? "—"}</span></div>`
@@ -220,7 +262,6 @@ export async function mountOmniProfiler(root, ctx) {
 
     if (rm.modality === "image") {
       badgesEl.innerHTML = `<span class="badge badge-amber">Image E2E ${rm.e2e_ms} ms</span>`;
-      mediaHintEl.textContent = "image/png";
       mediaPreviewEl.innerHTML = rm.media_base64
         ? `<img src="data:${escapeHtml(rm.media_mime || "image/png")};base64,${rm.media_base64}" alt="Generated output" />`
         : `<div class="muted">Image generated in ${rm.e2e_ms} ms.</div>`;
@@ -233,9 +274,8 @@ export async function mountOmniProfiler(root, ctx) {
       <span class="badge badge-green">${rm.tok_per_s ?? "—"} tok/s</span>
       <span class="badge badge-amber">${rm.output_tokens} tok · E2E ${rm.e2e_ms} ms</span>
     `;
-    mediaHintEl.textContent = t("prof_card_response_hint");
     mediaPreviewEl.innerHTML = `<div class="output-box">${escapeHtml(rm.output_text || "")}</div>`;
-    if (rm.itl_ms?.length) {
+    if (activeTab === "output" && rm.itl_ms?.length) {
       itlEl.style.display = "block";
       if (!itlChart) itlChart = initChart(itlEl);
       const speeds = rm.itl_ms.map((ms) => (ms > 0 ? +(1000 / ms).toFixed(1) : 0));
@@ -262,13 +302,24 @@ export async function mountOmniProfiler(root, ctx) {
     resizeChart(catChart);
   }
 
-  function renderTable() {
+  function renderActiveTab() {
     const rep = activeProfile?.analysis;
-    const el = root.querySelector("#analysis-table");
+    tablePanel.style.display = activeTab === "breakdown" || activeTab === "output" ? "none" : "block";
+    breakdownPanel.style.display = activeTab === "breakdown" ? "block" : "none";
+    outputPanel.style.display = activeTab === "output" ? "flex" : "none";
+
+    if (activeTab === "breakdown") {
+      requestAnimationFrame(() => renderBreakdown(rep));
+      return;
+    }
+    if (activeTab === "output") {
+      requestAnimationFrame(() => renderRequestResult(lastRequestMetrics));
+      return;
+    }
     if (!rep) return;
 
     if (activeTab === "kernels") {
-      el.innerHTML = rep.top_kernels.length
+      tablePanel.innerHTML = rep.top_kernels.length
         ? `<table>
             <thead><tr>
               <th>${escapeHtml(t("col_kernel"))}</th>
@@ -295,13 +346,14 @@ export async function mountOmniProfiler(root, ctx) {
           </table>`
         : `<div class="muted" style="padding:14px;">${escapeHtml(t("prof_no_kernels"))}</div>`;
     } else if (activeTab === "operators") {
-      el.innerHTML = `
+      tablePanel.innerHTML = `
         <table>
           <thead><tr>
             <th>${escapeHtml(t("col_op"))}</th>
             <th>${escapeHtml(t("col_shapes"))}</th>
             <th class="num">${escapeHtml(t("col_calls"))}</th>
             <th class="num">${escapeHtml(t("col_self_cpu"))}</th>
+            <th class="num">${escapeHtml(t("col_incl_cpu"))}</th>
             <th class="num">${escapeHtml(t("col_gpu_ms"))}</th>
             <th class="num">${escapeHtml(t("col_pct_gpu"))}</th>
           </tr></thead>
@@ -313,6 +365,7 @@ export async function mountOmniProfiler(root, ctx) {
                   <td class="mono muted">${escapeHtml(o.input_dims_sample)}</td>
                   <td class="num">${o.count}</td>
                   <td class="num">${o.self_cpu_ms.toFixed(3)}</td>
+                  <td class="num muted">${(o.inclusive_cpu_ms ?? o.self_cpu_ms).toFixed(3)}</td>
                   <td class="num">${o.gpu_ms.toFixed(3)}</td>
                   <td class="num">${o.pct_of_gpu_busy.toFixed(1)}%</td>
                 </tr>`
@@ -321,7 +374,7 @@ export async function mountOmniProfiler(root, ctx) {
           </tbody>
         </table>`;
     } else {
-      el.innerHTML = rep.top_idle_gaps.length
+      tablePanel.innerHTML = rep.top_idle_gaps.length
         ? `<table>
             <thead><tr>
               <th class="num">${escapeHtml(t("col_start_ms"))}</th>
@@ -345,10 +398,10 @@ export async function mountOmniProfiler(root, ctx) {
         : `<div class="muted" style="padding:14px;">${escapeHtml(t("prof_no_gaps"))}</div>`;
     }
 
-    el.querySelectorAll("[data-focus-name]").forEach((row) => {
+    tablePanel.querySelectorAll("[data-focus-name]").forEach((row) => {
       row.addEventListener("click", () => timelineViewer && timelineViewer.focusByName(row.dataset.focusName));
     });
-    el.querySelectorAll("[data-gap-start]").forEach((row) => {
+    tablePanel.querySelectorAll("[data-gap-start]").forEach((row) => {
       row.addEventListener("click", () => {
         if (timelineViewer) {
           timelineViewer.focusRange(Number(row.dataset.gapStart), Number(row.dataset.gapDur));
@@ -357,40 +410,36 @@ export async function mountOmniProfiler(root, ctx) {
     });
   }
 
-  async function openProfile(profileId, fileName = null) {
+  async function openProfile(profileId, artifactId = null) {
     statusEl.textContent = `${t("prof_loading")} ${profileId}…`;
-    const qs = fileName ? `?file=${encodeURIComponent(fileName)}` : "";
+    const qs = artifactId ? `?artifact_id=${encodeURIComponent(artifactId)}` : "";
     const [detail, tlData] = await Promise.all([
       apiJson(`/api/profiles/${encodeURIComponent(profileId)}${qs}`),
       apiJson(`/api/profiles/${encodeURIComponent(profileId)}/timeline${qs}`),
     ]);
     activeProfile = detail;
-    activeFile = fileName || detail.analysis?.trace_file || null;
+    activeArtifactId = detail.selected_artifact_id || detail.primary_artifact_id || detail.artifacts?.[0]?.artifact_id || null;
 
     if (timelineViewer) timelineViewer.destroy();
     timelineViewer = new TraceTimelineViewer(timelineMount, tlData);
 
-    // Multi-stage file switcher when a capture produced multiple trace files
-    const entries = (detail.trace_files || []).map((f) => {
-      const parts = f.split("/");
-      const base = parts[parts.length - 1];
-      const parent = parts.length >= 2 ? parts[parts.length - 2] : "";
-      const key = parent ? `${parent}/${base}` : base;
-      const label = base.startsWith("trace_rank") && parent ? `${parent.slice(-18)}/${base}` : base;
-      return { key, base, label };
-    });
-    if (entries.length > 1) {
+    setCaptureVisible(false);
+    loadedMetaEl.innerHTML = `<span class="mono">${escapeHtml(detail.profile_id)}</span> · <span class="badge">${escapeHtml(detail.mode)}</span> · ${escapeHtml(detail.prompt_preview || tlData.artifact_label || "")}`;
+
+    // Multi-stage artifact switcher using deterministic artifact_id
+    const arts = detail.artifacts || [];
+    if (arts.length > 1) {
       stageFilesBar.style.display = "flex";
       stageFilesBar.innerHTML =
         `<span class="history-prefix">${escapeHtml(t("omni_trace_files"))}</span>` +
-        entries
+        arts
           .map(
-            (e) =>
-              `<button class="history-pill ${e.key === activeFile || e.base === activeFile ? "active" : ""}" data-stage-file="${escapeHtml(e.key)}">${escapeHtml(e.label)}</button>`
+            (a) =>
+              `<button class="history-pill ${a.artifact_id === activeArtifactId ? "active" : ""}" data-art-id="${escapeHtml(a.artifact_id)}" title="${escapeHtml(a.rel_path)}">${escapeHtml(a.label)} <span class="muted">(${(a.size_bytes / 1024).toFixed(0)}KB)</span></button>`
           )
           .join("");
-      stageFilesBar.querySelectorAll("[data-stage-file]").forEach((btn) => {
-        btn.addEventListener("click", () => openProfile(profileId, btn.dataset.stageFile));
+      stageFilesBar.querySelectorAll("[data-art-id]").forEach((btn) => {
+        btn.addEventListener("click", () => openProfile(profileId, btn.dataset.artId));
       });
     } else {
       stageFilesBar.style.display = "none";
@@ -406,7 +455,7 @@ export async function mountOmniProfiler(root, ctx) {
         <div class="kpi-card">
           <div class="kpi-label">${escapeHtml(hasGpu ? t("prof_kpi_gpu_active") : t("prof_kpi_span"))}</div>
           <div class="kpi-value" style="color:${hasGpu ? "var(--green)" : "var(--accent)"};">${hasGpu ? `${rep.gpu_active_pct.toFixed(1)}%` : `${rep.trace_span_ms.toFixed(1)} ms`}</div>
-          <div class="kpi-sub">${escapeHtml(hasGpu ? `${t("prof_kpi_idle_bubble")}: ${rep.gpu_idle_pct.toFixed(1)}%` : t("prof_kpi_cpu_flame"))}</div>
+          <div class="kpi-sub">${escapeHtml(hasGpu ? `${t("prof_kpi_idle_bubble")}: ${rep.gpu_idle_pct.toFixed(1)}% · GPU span ${(rep.gpu_span_ms || rep.trace_span_ms).toFixed(1)} ms` : t("prof_kpi_cpu_flame"))}</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">${escapeHtml(hasGpu ? t("prof_kpi_gpu_busy") : t("prof_kpi_cpu_ops"))}</div>
@@ -425,39 +474,40 @@ export async function mountOmniProfiler(root, ctx) {
         </div>
       `;
 
-      const fName = activeFile || rep.trace_file;
-      const rawUrl = `/api/profiles/${encodeURIComponent(detail.profile_id)}/raw/${encodeURIComponent(fName)}`;
+      const dlRef = activeArtifactId || rep.trace_file;
+      const rawUrl = `/api/profiles/${encodeURIComponent(detail.profile_id)}/raw/${encodeURIComponent(dlRef)}`;
       root.querySelector("#raw-actions").innerHTML = `
         <a class="btn btn-secondary btn-xs" href="${rawUrl}" download>${escapeHtml(t("prof_btn_download"))}</a>
         <button id="btn-ext-perfetto" class="btn btn-secondary btn-xs">${escapeHtml(t("prof_btn_perfetto"))}</button>
       `;
       root.querySelector("#btn-ext-perfetto").addEventListener("click", () => {
-        openTraceInPerfetto(rawUrl, `TraceDash Omni ${detail.profile_id}`, fName).catch((err) => {
+        openTraceInPerfetto(rawUrl, `TraceDash Omni ${detail.profile_id}`, rep.trace_file).catch((err) => {
           statusEl.textContent = err.message;
         });
       });
 
-      requestAnimationFrame(() => renderBreakdown(rep));
       activeTab = hasGpu ? "kernels" : "operators";
       root.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === activeTab));
-      renderTable();
+      renderActiveTab();
     }
     statusEl.textContent = `${t("prof_loaded")} ${profileId}。`;
   }
 
   async function refreshHistory(autoLoad = false) {
-    const runs = (await apiJson("/api/profiles?limit=12")).filter((r) => r.status === "completed" && r.analysis);
+    const runs = (
+      await apiJson(`/api/profiles?limit=12&instance_id=${encodeURIComponent(inst.id)}`)
+    ).filter((r) => r.status === "completed" && r.analysis);
     const bar = root.querySelector("#prof-history-bar");
     const prefix = runs.length
-      ? `<span class="history-prefix">${escapeHtml(getLang() === "zh" ? "历史 Trace：" : "Recent Traces:")}</span>`
+      ? `<span class="history-prefix">${escapeHtml(getLang() === "zh" ? "历史 Trace：" : "Recent:")}</span>`
       : "";
     bar.innerHTML =
       prefix +
       runs
-        .slice(0, 6)
+        .slice(0, 5)
         .map((r) => {
           const isImp = r.mode === "imported";
-          const tag = isImp ? (getLang() === "zh" ? "导入" : "Import") : (getLang() === "zh" ? "在线" : "Live");
+          const tag = isImp ? (getLang() === "zh" ? "导入" : "Import") : getLang() === "zh" ? "在线" : "Live";
           const raw = (r.prompt_preview || r.profile_id).trim();
           const shortLbl = raw.length > 20 ? `${raw.slice(0, 19)}…` : raw;
           return `<button class="history-pill ${activeProfile?.profile_id === r.profile_id ? "active" : ""}" data-pid="${escapeHtml(r.profile_id)}" title="${escapeHtml(raw)}">
@@ -475,6 +525,9 @@ export async function mountOmniProfiler(root, ctx) {
     });
     if (autoLoad && runs.length && !activeProfile) {
       await openProfile(runs[0].profile_id);
+    } else if (!runs.length) {
+      setCaptureVisible(true);
+      statusEl.textContent = t("prof_empty_instance");
     }
   }
 
@@ -483,11 +536,10 @@ export async function mountOmniProfiler(root, ctx) {
       root.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       activeTab = btn.dataset.tab;
-      renderTable();
+      renderActiveTab();
     });
   });
 
-  const form = root.querySelector("#omni-prof-form");
   const btnTest = root.querySelector("#btn-omni-test");
   const btnProf = root.querySelector("#btn-omni-profile");
 
@@ -497,6 +549,9 @@ export async function mountOmniProfiler(root, ctx) {
     const model = String(fd.get("model") || "").trim();
     const prompt = String(fd.get("prompt") || "");
     detailsSection.style.display = "flex";
+    activeTab = "output";
+    root.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === "output"));
+    renderActiveTab();
     btnTest.disabled = btnProf.disabled = true;
     statusEl.textContent = t("prof_streaming");
     try {
@@ -591,10 +646,12 @@ export async function mountOmniProfiler(root, ctx) {
   return {
     onThemeChange() {
       if (timelineViewer) timelineViewer.render();
-      if (activeProfile?.analysis) renderBreakdown(activeProfile.analysis);
+      if (activeTab === "breakdown" && activeProfile?.analysis) renderBreakdown(activeProfile.analysis);
+      if (activeTab === "output" && lastRequestMetrics) renderRequestResult(lastRequestMetrics);
     },
     destroy() {
       if (timelineViewer) timelineViewer.destroy();
+      disposeChartsIn(root);
     },
   };
 }

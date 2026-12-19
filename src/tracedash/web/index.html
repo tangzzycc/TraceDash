@@ -50,16 +50,24 @@
           <option value="6h">6h</option>
         </select>
 
-        <button id="btn-theme" class="pill-btn" title="切换界面主题">
-          <span class="theme-swatch"></span>
-          <span id="theme-label">极曜黑</span>
-        </button>
-
-        <button id="btn-lang" class="pill-btn pill-mono" title="切换中 / EN">中 / EN</button>
-
         <div class="ws-chip" title="WebSocket 实时推送">
           <span id="ws-dot" class="dot dot-muted"></span>
           <span id="ws-label">连接中</span>
+        </div>
+
+        <div class="menu-wrap">
+          <button id="btn-settings" class="pill-btn" aria-haspopup="true" aria-expanded="false">
+            <span class="theme-swatch"></span>
+            <span data-i18n="settings_btn">设置</span>
+            <span style="opacity:.6;">▾</span>
+          </button>
+          <div id="settings-menu" class="popover-menu" style="display:none;">
+            <button id="btn-theme" class="popover-item" title="切换界面主题">
+              <span class="theme-swatch"></span>
+              <span id="theme-label">极曜黑</span>
+            </button>
+            <button id="btn-lang" class="popover-item pill-mono" title="切换中 / EN">EN</button>
+          </div>
         </div>
       </div>
     </header>

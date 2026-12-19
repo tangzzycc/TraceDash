@@ -16,8 +16,8 @@ export const CATEGORY_COLORS = {
   "Collective Comm": "#fb7185",
   "Host Sync": "#fbbf24",
   Annotation: "#f472b6",
-  "CPU Op": "#3b82f6",
-  Other: "#64748b",
+  "CPU Op": "#2563eb",
+  Other: "#71717a",
 };
 
 const CPU_DEPTH_PALETTE = [
@@ -28,10 +28,29 @@ const CPU_DEPTH_PALETTE = [
   "#4f46e5",
   "#7c3aed",
   "#0891b2",
-  "#38bdf8",
-  "#10b981",
-  "#6366f1",
+  "#0369a1",
+  "#047857",
+  "#4338ca",
 ];
+
+const _contrastCache = new Map();
+
+function contrastTextFor(hex) {
+  if (_contrastCache.has(hex)) return _contrastCache.get(hex);
+  const clean = (hex || "#475569").replace("#", "");
+  if (clean.length !== 6) return "#f8fafc";
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  const lin = (c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  const L = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  // Compare WCAG contrast against #0f172a (L~0.008) vs #f8fafc (L~0.96)
+  const crDark = (L + 0.05) / (0.008 + 0.05);
+  const crLight = (0.96 + 0.05) / (L + 0.05);
+  const chosen = crDark >= crLight ? "#0f172a" : "#f8fafc";
+  _contrastCache.set(hex, chosen);
+  return chosen;
+}
 
 function getTimelineTheme() {
   const cs = getComputedStyle(document.documentElement);
@@ -101,11 +120,14 @@ export class TraceTimelineViewer {
     this.tracks = (data.tracks || []).map((tItem) => ({ ...tItem, collapsed: false }));
     this.idleGaps = data.idle_gaps || [];
     this.minimap = data.minimap || [];
-    this.hwTrack = data.hardware_track || [];
+    this.hwAligned = Boolean(data.hardware_aligned);
+    this.captureWindowMs = data.capture_window_ms || null;
+    this.hwTrack = this.hwAligned ? data.hardware_track || [] : [];
     this.durationUs = Math.max(1, data.duration_us || 1);
 
     this.viewStart = 0;
     this.viewEnd = this.durationUs;
+    this.prevViewport = null;
     this.labelWidth = 196;
     this.rulerHeight = 28;
     this.rowHeight = 21;
@@ -171,12 +193,15 @@ export class TraceTimelineViewer {
       ? `<span class="badge badge-green">${esc(t("tl_mode_gpu"))}</span>`
       : `<span class="badge badge-amber">${esc(t("tl_mode_cpu"))}</span>`;
 
+    const totalRaw = this.tracks.reduce((acc, tr) => acc + (tr.total_raw || tr.events.length), 0);
+    const totalShown = this.tracks.reduce((acc, tr) => acc + (tr.shown || tr.events.length), 0);
+
     this.container.innerHTML = `
-      <div class="tl-shell">
+      <div class="tl-shell" tabindex="0">
         <div class="tl-toolbar">
           <div class="tl-toolbar-left">
             ${modeBadge}
-            <span class="tl-meta-text">${esc(this.data.trace_file)} · ${esc(t("tl_total"))} ${fmtTimeUs(this.durationUs)}</span>
+            <span class="tl-meta-text">${esc(this.data.artifact_label || this.data.trace_file)} · ${esc(t("tl_total"))} ${fmtTimeUs(this.durationUs)} · ${esc(t("tl_loaded_stats"))} ${totalRaw.toLocaleString()} / ${totalShown.toLocaleString()}</span>
           </div>
           <div class="tl-toolbar-right">
             <div class="tl-search-wrap">
@@ -185,6 +210,7 @@ export class TraceTimelineViewer {
               <button class="btn-icon-soft tl-prev" title="${esc(t("tl_prev"))}">&lsaquo;</button>
               <button class="btn-icon-soft tl-next" title="${esc(t("tl_next"))}">&rsaquo;</button>
             </div>
+            <button class="btn btn-secondary btn-xs tl-back" style="display:none;" title="${esc(t("tl_back_view"))}">↩ ${esc(t("tl_back_view"))}</button>
             <button class="btn btn-secondary btn-xs tl-zoom-in" title="${esc(t("tl_zoom_in"))}">+</button>
             <button class="btn btn-secondary btn-xs tl-zoom-out" title="${esc(t("tl_zoom_out"))}">&minus;</button>
             <button class="btn btn-secondary btn-xs tl-fit" title="${esc(t("tl_fit"))}">${esc(t("tl_fit"))}</button>
@@ -211,6 +237,8 @@ export class TraceTimelineViewer {
       </div>
     `;
 
+    this.shellEl = this.container.querySelector(".tl-shell");
+    this.backBtn = this.container.querySelector(".tl-back");
     this.minimapCanvas = this.container.querySelector(".tl-minimap");
     this.canvas = this.container.querySelector(".tl-canvas");
     this.canvasWrap = this.container.querySelector(".tl-canvas-wrap");
@@ -229,9 +257,15 @@ export class TraceTimelineViewer {
       layouts.push({ track, y, height: h, rows });
       y += h + 1;
     }
-    if (this.hwTrack.length >= 2) {
-      layouts.push({ track: { id: "__hw__", label: "GPU Util / Power", kind: "hw" }, y, height: 54, rows: 1 });
-      y += 55;
+    if (this.hwAligned && this.hwTrack.length >= 1) {
+      const hasPwr = this.hwTrack.some((p) => p.power_w != null);
+      layouts.push({
+        track: { id: "__hw__", label: hasPwr ? "GPU Busy % / PPT" : "GPU Busy % (Driver)", kind: "hw" },
+        y,
+        height: 56,
+        rows: 1,
+      });
+      y += 57;
     }
     this.trackLayouts = layouts;
     this.totalHeight = Math.max(220, y + 8);
@@ -249,6 +283,13 @@ export class TraceTimelineViewer {
     this.container.querySelector(".tl-zoom-in").addEventListener("click", () => this.zoom(0.55));
     this.container.querySelector(".tl-zoom-out").addEventListener("click", () => this.zoom(1.8));
     this.container.querySelector(".tl-fit").addEventListener("click", () => this.fit());
+    this.backBtn.addEventListener("click", () => {
+      if (!this.prevViewport) return;
+      [this.viewStart, this.viewEnd] = this.prevViewport;
+      this.prevViewport = null;
+      this.backBtn.style.display = "none";
+      this.render();
+    });
 
     this.container.querySelectorAll(".tl-chip").forEach((chip) => {
       chip.addEventListener("click", () => {
@@ -260,11 +301,21 @@ export class TraceTimelineViewer {
           this.hiddenCategories.add(cat);
           chip.classList.remove("active");
         }
+        if (this.searchQuery) this._runSearch(this.searchInput.value.trim(), false);
+        if (this.measureRange) this._renderMeasureInspector();
         this.render();
       });
     });
 
     this.searchInput.addEventListener("input", () => this._runSearch(this.searchInput.value.trim()));
+    this.searchInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        this._stepSearch(e.shiftKey ? -1 : 1);
+      } else if (e.key === "Escape") {
+        this.searchInput.blur();
+      }
+    });
     this.container.querySelector(".tl-prev").addEventListener("click", () => this._stepSearch(-1));
     this.container.querySelector(".tl-next").addEventListener("click", () => this._stepSearch(1));
 
@@ -283,6 +334,7 @@ export class TraceTimelineViewer {
     );
 
     this.canvas.addEventListener("mousedown", (e) => {
+      this.shellEl?.focus({ preventScroll: true });
       const rect = this.canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
@@ -419,6 +471,7 @@ export class TraceTimelineViewer {
 
     this._onKeyDown = (e) => {
       if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+      if (!this.shellEl || !this.shellEl.contains(document.activeElement)) return;
       const span = this.viewEnd - this.viewStart;
       if (e.key === "w" || e.key === "W") this.zoom(0.65);
       else if (e.key === "s" || e.key === "S") this.zoom(1.5);
@@ -498,7 +551,11 @@ export class TraceTimelineViewer {
     this.render();
   }
 
-  focusRange(startUs, durUs) {
+  focusRange(startUs, durUs, savePrev = true) {
+    if (savePrev && !this.prevViewport) {
+      this.prevViewport = [this.viewStart, this.viewEnd];
+      if (this.backBtn) this.backBtn.style.display = "inline-flex";
+    }
     const pad = Math.max(durUs * 2.5, this.durationUs * 0.005);
     this.viewStart = Math.max(0, startUs - pad);
     this.viewEnd = Math.min(this.durationUs, startUs + durUs + pad);
@@ -509,30 +566,36 @@ export class TraceTimelineViewer {
   }
 
   focusByName(targetName) {
+    let bestExact = null;
+    let bestSub = null;
     const q = targetName.toLowerCase();
-    let best = null;
     for (const track of this.tracks) {
       for (const ev of track.events) {
+        if (this.hiddenCategories.has(this.strings[ev[3]])) continue;
         const name = this.strings[ev[2]];
-        if (name === targetName || name.toLowerCase().includes(q)) {
-          if (!best || ev[1] > best.ev[1]) best = { track, ev };
+        if (name === targetName) {
+          if (!bestExact || ev[1] > bestExact.ev[1]) bestExact = { track, ev };
+        } else if (!bestExact && name.toLowerCase().includes(q)) {
+          if (!bestSub || ev[1] > bestSub.ev[1]) bestSub = { track, ev };
         }
       }
     }
+    const best = bestExact || bestSub;
     if (!best) return;
     this.selectedEvent = best;
-    this.focusRange(best.ev[0], best.ev[1]);
+    this.focusRange(best.ev[0], best.ev[1], true);
     this._renderInspector();
     this.container.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
-  _runSearch(query) {
+  _runSearch(query, jump = true) {
     this.searchQuery = query.toLowerCase();
     this.searchMatches = [];
     this.searchIdx = -1;
     if (this.searchQuery) {
       for (const track of this.tracks) {
         for (const ev of track.events) {
+          if (this.hiddenCategories.has(this.strings[ev[3]])) continue;
           if (this.strings[ev[2]].toLowerCase().includes(this.searchQuery)) {
             this.searchMatches.push({ track, ev });
           }
@@ -540,7 +603,7 @@ export class TraceTimelineViewer {
       }
       this.searchMatches.sort((a, b) => a.ev[0] - b.ev[0]);
       this.searchCountEl.textContent = `${this.searchMatches.length}`;
-      if (this.searchMatches.length) {
+      if (jump && this.searchMatches.length) {
         this._stepSearch(1);
         return;
       }
@@ -610,6 +673,7 @@ export class TraceTimelineViewer {
     let count = 0;
     for (const track of this.tracks) {
       for (const ev of track.events) {
+        if (this.hiddenCategories.has(this.strings[ev[3]])) continue;
         if (ev[0] + ev[1] >= lo && ev[0] <= hi) count += 1;
       }
     }
@@ -794,26 +858,46 @@ export class TraceTimelineViewer {
           const name = this.strings[nameIdx];
           const isMatch = !this.searchQuery || name.toLowerCase().includes(this.searchQuery);
           const isSel = this.selectedEvent && this.selectedEvent.ev === ev;
+          const fillCol = colorFor(cat, track.kind, depth);
 
-          ctx.globalAlpha = isMatch ? 0.93 : 0.16;
-          ctx.fillStyle = colorFor(cat, track.kind, depth);
+          ctx.globalAlpha = isMatch ? 0.94 : 0.16;
+          ctx.fillStyle = fillCol;
           fillSliceRect(ctx, x0, ry, bw, this.rowHeight);
+
+          // Diagonal stripe hatch on Memory Copy / Memset to distinguish from Other gray
+          if (cat === "Memory Copy / Memset" && bw >= 6) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(x0, ry, bw, this.rowHeight);
+            ctx.clip();
+            ctx.strokeStyle = "rgba(255, 255, 255, 0.24)";
+            ctx.lineWidth = 1.2;
+            for (let hx = x0 - this.rowHeight; hx < x0 + bw + this.rowHeight; hx += 7) {
+              ctx.beginPath();
+              ctx.moveTo(hx, ry + this.rowHeight);
+              ctx.lineTo(hx + this.rowHeight, ry);
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
 
           if (isSel) {
             ctx.globalAlpha = 1;
-            ctx.strokeStyle = th.text;
-            ctx.lineWidth = 1.8;
+            ctx.strokeStyle = "#0f172a";
+            ctx.lineWidth = 2.6;
             ctx.strokeRect(x0 + 0.5, ry + 0.5, Math.max(2, bw - 1), this.rowHeight - 1);
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 1.4;
+            ctx.strokeRect(x0 + 1.5, ry + 1.5, Math.max(2, bw - 3), this.rowHeight - 3);
           } else if (this.searchQuery && isMatch) {
             ctx.globalAlpha = 1;
-            ctx.strokeStyle = "#fbbf24";
-            ctx.lineWidth = 1.3;
-            ctx.strokeRect(x0 + 0.5, ry + 0.5, Math.max(2, bw - 1), this.rowHeight - 1);
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(x0, ry + this.rowHeight - 2.5, Math.max(2, bw), 2.5);
           }
 
-          if (bw >= 36) {
+          if (bw >= 34) {
             ctx.globalAlpha = isMatch ? 0.98 : 0.25;
-            ctx.fillStyle = th.sliceText;
+            ctx.fillStyle = contrastTextFor(fillCol);
             const maxChars = Math.floor((bw - 10) / 6.7);
             if (maxChars >= 3) {
               const label = name.length > maxChars ? `${name.slice(0, maxChars - 1)}…` : name;
@@ -887,26 +971,77 @@ export class TraceTimelineViewer {
 
   _renderHardwareTrack(ctx, y, height, plotW, th) {
     const pts = this.hwTrack;
-    if (pts.length < 2) return;
-    const t0 = pts[0].ts_ms;
-    const spanMs = Math.max(1, pts[pts.length - 1].ts_ms - t0);
+    if (!pts.length || !this.captureWindowMs) return;
+    const [winStart, winEnd] = this.captureWindowMs;
+    const winSpanMs = Math.max(1, winEnd - winStart);
+
     ctx.save();
     ctx.beginPath();
     ctx.rect(this.labelWidth, y, plotW, height);
     ctx.clip();
 
+    // Estimate sample interval; if zoomed tighter than 1 period, mark low resolution honestly.
+    const sampleStepUs = pts.length >= 2 ? ((pts[1].ts_ms - pts[0].ts_ms) * 1000) : 200_000;
+    const viewSpanUs = this.viewEnd - this.viewStart;
+    if (viewSpanUs < sampleStepUs * 0.8) {
+      ctx.fillStyle = th.muted;
+      ctx.font = `11px ${th.fontSans}`;
+      ctx.textBaseline = "middle";
+      ctx.fillText(`${t("tl_low_res")} (~${Math.round(sampleStepUs / 1000)} ms/sample)`, this.labelWidth + 12, y + height / 2);
+      ctx.restore();
+      return;
+    }
+
+    const toPx = (tsMs) => {
+      const relUs = ((tsMs - winStart) / winSpanMs) * this.durationUs;
+      return this._usToX(relUs, plotW);
+    };
+
+    // Plot GPU Busy % (solid green + raw sample dots)
     ctx.beginPath();
     for (let i = 0; i < pts.length; i++) {
-      const relUs = ((pts[i].ts_ms - t0) / spanMs) * this.durationUs;
-      const px = this._usToX(relUs, plotW);
+      const px = toPx(pts[i].ts_ms);
       const util = Math.max(0, Math.min(100, pts[i].util || 0));
-      const py = y + height - 6 - (util / 100) * (height - 14);
+      const py = y + height - 7 - (util / 100) * (height - 16);
       if (i === 0) ctx.moveTo(px, py);
       else ctx.lineTo(px, py);
     }
     ctx.strokeStyle = th.green;
     ctx.lineWidth = 1.7;
     ctx.stroke();
+
+    ctx.fillStyle = th.green;
+    for (const p of pts) {
+      const px = toPx(p.ts_ms);
+      const py = y + height - 7 - (Math.max(0, Math.min(100, p.util || 0)) / 100) * (height - 16);
+      ctx.beginPath();
+      ctx.arc(px, py, 2.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Plot PPT Power W (dashed amber) when present
+    const pwrVals = pts.map((p) => p.power_w).filter((v) => v != null);
+    if (pwrVals.length >= 2) {
+      const maxPwr = Math.max(50, ...pwrVals) * 1.1;
+      ctx.beginPath();
+      ctx.setLineDash([4, 3]);
+      let started = false;
+      for (const p of pts) {
+        if (p.power_w == null) continue;
+        const px = toPx(p.ts_ms);
+        const py = y + height - 7 - (Math.max(0, p.power_w) / maxPwr) * (height - 16);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      ctx.strokeStyle = "#fbbf24";
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
     ctx.restore();
   }
 }

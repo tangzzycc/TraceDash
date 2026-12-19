@@ -1,5 +1,24 @@
 const observers = new WeakMap();
 
+export function rangeToMs(rangeStr) {
+  const map = { "5m": 5 * 60_000, "15m": 15 * 60_000, "1h": 3_600_000, "6h": 6 * 3_600_000 };
+  return map[rangeStr] || 15 * 60_000;
+}
+
+export function insertDataGaps(points, maxGapMs = 15_000) {
+  if (!points || points.length < 2) return points || [];
+  const out = [points[0]];
+  for (let i = 1; i < points.length; i++) {
+    const prev = points[i - 1];
+    const curr = points[i];
+    if (curr[0] - prev[0] > maxGapMs) {
+      out.push([prev[0] + 1, null]);
+    }
+    out.push(curr);
+  }
+  return out;
+}
+
 function getThemeColors() {
   const cs = getComputedStyle(document.documentElement);
   const v = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
@@ -12,7 +31,7 @@ function getThemeColors() {
     tooltipBg: v("--chart-tooltip-bg", "rgba(18,18,24,0.96)"),
     border: v("--border-strong", "rgba(255,255,255,0.16)"),
     fontMono: v("--font-mono", '"Maple Mono", monospace'),
-    fontSans: v("--font-sans", '"Maple Mono", sans-serif'),
+    fontSans: v("--font-sans", "system-ui, sans-serif"),
   };
 }
 
@@ -20,7 +39,7 @@ function buildAxisStyle(th) {
   return {
     axisLine: { lineStyle: { color: th.axis } },
     axisTick: { show: false },
-    axisLabel: { color: th.label, fontSize: 11, fontFamily: th.fontMono, hideOverlap: true },
+    axisLabel: { color: th.label, fontSize: 11.5, fontFamily: th.fontMono, hideOverlap: true },
     splitLine: { lineStyle: { color: th.grid, type: "dashed" } },
   };
 }
@@ -52,6 +71,19 @@ export function initChart(el, group = null) {
   return chart;
 }
 
+export function disposeChartsIn(root) {
+  if (!root || !window.echarts) return;
+  root.querySelectorAll(".chart-box, .chart-box-tall, .chart-box-sm").forEach((el) => {
+    const ro = observers.get(el);
+    if (ro) {
+      ro.disconnect();
+      observers.delete(el);
+    }
+    const inst = window.echarts.getInstanceByDom(el);
+    if (inst && !inst.isDisposed()) inst.dispose();
+  });
+}
+
 export function resizeChart(chart) {
   if (!chart || chart.isDisposed()) return;
   requestAnimationFrame(() => {
@@ -63,6 +95,7 @@ export function setTimeSeriesOption(chart, seriesList, yUnit = "", extra = {}) {
   if (!chart) return;
   const th = getThemeColors();
   const axisStyle = buildAxisStyle(th);
+  const maxGapMs = extra.maxGapMs ?? 15_000;
   chart.setOption(
     {
       backgroundColor: "transparent",
@@ -83,16 +116,18 @@ export function setTimeSeriesOption(chart, seriesList, yUnit = "", extra = {}) {
         itemHeight: 3,
         icon: "rect",
         pageIconColor: th.label,
-        textStyle: { color: th.label, fontSize: 11, fontFamily: th.fontSans },
+        textStyle: { color: th.label, fontSize: 11.5, fontFamily: th.fontSans },
       },
-      grid: { top: 16, right: 16, bottom: 34, left: 10, containLabel: true },
+      grid: { top: 14, right: 16, bottom: 34, left: 10, containLabel: true },
       xAxis: {
         type: "time",
+        min: extra.xMin ?? null,
+        max: extra.xMax ?? null,
         ...axisStyle,
         splitLine: { show: false },
         axisLabel: {
           color: th.label,
-          fontSize: 10.5,
+          fontSize: 11,
           fontFamily: th.fontMono,
           hideOverlap: true,
           formatter: (val) => fmtClock(val),
@@ -105,7 +140,7 @@ export function setTimeSeriesOption(chart, seriesList, yUnit = "", extra = {}) {
         ...axisStyle,
         axisLabel: {
           color: th.label,
-          fontSize: 10.5,
+          fontSize: 11,
           fontFamily: th.fontMono,
           formatter: (v) => (yUnit ? `${v}${yUnit}` : `${v}`),
         },
@@ -116,11 +151,16 @@ export function setTimeSeriesOption(chart, seriesList, yUnit = "", extra = {}) {
         stack: s.stack || undefined,
         step: s.step || undefined,
         smooth: s.smooth ?? false,
+        connectNulls: false,
         showSymbol: false,
-        areaStyle: s.area ? { opacity: s.stack ? 0.36 : 0.14 } : undefined,
+        areaStyle: s.area ? { opacity: s.stack ? 0.34 : 0.12 } : undefined,
         itemStyle: s.color ? { color: s.color } : undefined,
-        lineStyle: { width: 1.9, ...(s.color ? { color: s.color } : {}) },
-        data: s.data || [],
+        lineStyle: {
+          width: 1.9,
+          type: s.dashed ? "dashed" : "solid",
+          ...(s.color ? { color: s.color } : {}),
+        },
+        data: insertDataGaps(s.data || [], maxGapMs),
       })),
     },
     true
@@ -132,6 +172,7 @@ export function setDualAxisOption(chart, leftSeries, rightSeries, leftUnit = "",
   if (!chart) return;
   const th = getThemeColors();
   const axisStyle = buildAxisStyle(th);
+  const maxGapMs = opts.maxGapMs ?? 15_000;
   const all = [
     ...leftSeries.map((s) => ({ ...s, yAxisIndex: 0 })),
     ...rightSeries.map((s) => ({ ...s, yAxisIndex: 1 })),
@@ -155,16 +196,18 @@ export function setDualAxisOption(chart, leftSeries, rightSeries, leftUnit = "",
         itemWidth: 12,
         itemHeight: 3,
         icon: "rect",
-        textStyle: { color: th.label, fontSize: 11, fontFamily: th.fontSans },
+        textStyle: { color: th.label, fontSize: 11.5, fontFamily: th.fontSans },
       },
-      grid: { top: 16, right: 14, bottom: 34, left: 10, containLabel: true },
+      grid: { top: 14, right: 14, bottom: 34, left: 10, containLabel: true },
       xAxis: {
         type: "time",
+        min: opts.xMin ?? null,
+        max: opts.xMax ?? null,
         ...axisStyle,
         splitLine: { show: false },
         axisLabel: {
           color: th.label,
-          fontSize: 10.5,
+          fontSize: 11,
           fontFamily: th.fontMono,
           hideOverlap: true,
           formatter: (val) => fmtClock(val),
@@ -178,7 +221,7 @@ export function setDualAxisOption(chart, leftSeries, rightSeries, leftUnit = "",
           ...axisStyle,
           axisLabel: {
             color: th.label,
-            fontSize: 10.5,
+            fontSize: 11,
             fontFamily: th.fontMono,
             formatter: (v) => (leftUnit ? `${v}${leftUnit}` : `${v}`),
           },
@@ -191,7 +234,7 @@ export function setDualAxisOption(chart, leftSeries, rightSeries, leftUnit = "",
           splitLine: { show: false },
           axisLabel: {
             color: th.label,
-            fontSize: 10.5,
+            fontSize: 11,
             fontFamily: th.fontMono,
             formatter: (v) => (rightUnit ? `${v}${rightUnit}` : `${v}`),
           },
@@ -202,15 +245,16 @@ export function setDualAxisOption(chart, leftSeries, rightSeries, leftUnit = "",
         type: s.type || "line",
         yAxisIndex: s.yAxisIndex,
         step: s.step || undefined,
+        connectNulls: false,
         showSymbol: false,
-        areaStyle: s.area ? { opacity: 0.14 } : undefined,
+        areaStyle: s.area ? { opacity: 0.12 } : undefined,
         itemStyle: s.color ? { color: s.color } : undefined,
         lineStyle: {
           width: 1.9,
           type: s.dashed ? "dashed" : "solid",
           ...(s.color ? { color: s.color } : {}),
         },
-        data: s.data || [],
+        data: insertDataGaps(s.data || [], maxGapMs),
       })),
     },
     true
