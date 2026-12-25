@@ -1,6 +1,7 @@
 import { apiJson, apiUpload } from "../api.js";
 import { disposeChartsIn, escapeHtml, initChart, resizeChart, setCategoryBarOption } from "../charts.js";
 import { t } from "../i18n.js";
+import { StepCompare } from "../step_compare.js";
 import { CATEGORY_COLORS, TraceTimelineViewer } from "../timeline.js";
 
 const LAST_DIR_KEY = "tracedash_last_scan_dir";
@@ -86,6 +87,8 @@ export async function mountTraceLab(root) {
       <div id="diff-kernels" class="table-wrap"></div>
     </div>
 
+    <div id="lab-step-mount"></div>
+
     <div id="lab-summary-card" class="card" style="display:none;">
       <div class="card-header"><h3 id="lab-summary-title" class="card-title">${escapeHtml(t("lab_summary_title"))}</h3></div>
       <div class="grid-2">
@@ -113,6 +116,7 @@ export async function mountTraceLab(root) {
   let catChart = null;
   let activeReport = null;
   let viewer = null;
+  let stepView = null;
   let lastMarkdown = "";
   let lastScannedDir = null;
   let lastScannedFiles = [];
@@ -437,6 +441,12 @@ export async function mountTraceLab(root) {
       ${e2eCard}
       <div class="kpi-card"><div class="kpi-label">Decomposition Formula</div><div class="kpi-sub" style="white-space:normal;">${escapeHtml(d.decomposition_note || "")}</div></div>
     `;
+    if (stepView) stepView.destroy();
+    const nameOf = (sel) => root.querySelector(sel).selectedOptions[0]?.textContent.replace(/ \([\d.]+ ms\)$/, "").replace(/(\.pt)?(\.trace)?\.json(\.gz)?$/, "") || "";
+    stepView = new StepCompare(root.querySelector("#lab-step-mount"), [
+      { id: a, name: nameOf("#diff-a") },
+      { id: b, name: nameOf("#diff-b") },
+    ]);
     root.querySelector("#diff-md").textContent = d.markdown_table;
     root.querySelector("#diff-kernels").innerHTML = `
       <table>
@@ -477,10 +487,12 @@ export async function mountTraceLab(root) {
   return {
     onThemeChange() {
       if (viewer) viewer.render();
+      if (stepView) stepView.render();
       if (activeReport) renderCatChart(activeReport);
     },
     destroy() {
       if (viewer) viewer.destroy();
+      if (stepView) stepView.destroy();
       disposeChartsIn(root);
     },
   };

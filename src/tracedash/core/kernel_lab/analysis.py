@@ -17,22 +17,23 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
 
-# Exact enum order from ROCm/rocprof-compute-viewer src/config/config.cpp TokenColors()
+# Enum order follows ROCm/rocprof-compute-viewer src/config/config.cpp TokenColors();
+# colors are ours: greens compute, blues memory, pink LDS, greys control flow.
 TOKEN_TYPES: list[dict[str, Any]] = [
     {"id": 0, "name": "NONE", "color": "#64748b", "pipe": "other"},
-    {"id": 1, "name": "SMEM", "color": "#eab308", "pipe": "scalar"},
-    {"id": 2, "name": "SALU", "color": "#86efac", "pipe": "scalar"},
-    {"id": 3, "name": "VMEM", "color": "#f59e0b", "pipe": "vmem"},
-    {"id": 4, "name": "FLAT", "color": "#38bdf8", "pipe": "vmem"},
-    {"id": 5, "name": "LDS", "color": "#fb923c", "pipe": "vmem"},
+    {"id": 1, "name": "SMEM", "color": "#06b6d4", "pipe": "scalar"},
+    {"id": 2, "name": "SALU", "color": "#a3e635", "pipe": "scalar"},
+    {"id": 3, "name": "VMEM", "color": "#3b82f6", "pipe": "vmem"},
+    {"id": 4, "name": "FLAT", "color": "#7dd3fc", "pipe": "vmem"},
+    {"id": 5, "name": "LDS", "color": "#ec4899", "pipe": "vmem"},
     {"id": 6, "name": "VALU", "color": "#22c55e", "pipe": "valu"},
-    {"id": 7, "name": "JUMP", "color": "#818cf8", "pipe": "other"},
-    {"id": 8, "name": "NEXT", "color": "#a855f7", "pipe": "other"},
-    {"id": 9, "name": "IMMED", "color": "#475569", "pipe": "other"},
-    {"id": 10, "name": "TRAP", "color": "#ef4444", "pipe": "other"},
+    {"id": 7, "name": "JUMP", "color": "#94a3b8", "pipe": "other"},
+    {"id": 8, "name": "NEXT", "color": "#64748b", "pipe": "other"},
+    {"id": 9, "name": "IMMED", "color": "#64748b", "pipe": "other"},
+    {"id": 10, "name": "TRAP", "color": "#b91c1c", "pipe": "other"},
     {"id": 11, "name": "MSG", "color": "#94a3b8", "pipe": "other"},
     {"id": 12, "name": "BVH", "color": "#f43f5e", "pipe": "vmem"},
-    {"id": 13, "name": "MATRIX", "color": "#10b981", "pipe": "matrix"},
+    {"id": 13, "name": "MATRIX", "color": "#0f766e", "pipe": "matrix"},
 ]
 
 TOKEN_NAME_BY_ID: dict[int, str] = {t["id"]: t["name"] for t in TOKEN_TYPES}
@@ -55,7 +56,7 @@ WAVE_STATE_TYPES: list[dict[str, Any]] = [
     {"id": 0, "name": "NONE", "color": "#94a3b8"},
     {"id": 1, "name": "IDLE", "color": "#64748b"},
     {"id": 2, "name": "EXEC", "color": "#22c55e"},
-    {"id": 3, "name": "WAIT", "color": "#eab308"},
+    {"id": 3, "name": "WAIT", "color": "#f59e0b"},
     {"id": 4, "name": "STALL", "color": "#ef4444"},
 ]
 
@@ -488,9 +489,7 @@ def build_waitcnt_dependencies(
                     flat_load.append(line_num)
 
     result = [
-        {"wait_line": wl, "sources": sorted(srcs)}
-        for wl, srcs in sorted(merged.items())
-        if srcs
+        {"wait_line": wl, "sources": sorted(srcs)} for wl, srcs in sorted(merged.items()) if srcs
     ]
     return result
 
@@ -591,9 +590,7 @@ def build_flamegraph(
     }
 
     if has_source:
-        by_file: dict[str, dict[int, list[dict[str, Any]]]] = defaultdict(
-            lambda: defaultdict(list)
-        )
+        by_file: dict[str, dict[int, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
         for r in active:
             sf = r.get("source_file") or "<unattributed>"
             sl = int(r.get("source_line") or 0)
@@ -676,9 +673,7 @@ def build_flamegraph(
             root["stall"] += file_node["stall"]
             root["hits"] += file_node["hits"]
     else:
-        by_kind: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(
-            lambda: defaultdict(list)
-        )
+        by_kind: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
         for r in active:
             k = r.get("kind") or "other"
             op = r.get("mnemonic") or "other"
@@ -781,6 +776,30 @@ def build_microarch_diagnoses(
     hidden_pct = max(0.0, (1.0 - total_nonhidden / max(total_cycles, 1)) * 100.0)
     stall_pct = (total_stall / max(total_cycles, 1)) * 100.0
 
+    # 0. Memory instructions that cannot even issue: the request queue is already full,
+    # so more concurrency only makes the queue longer.
+    mem_stall = pipe_breakdown.get("memory", {}).get("stall", 0)
+    mem_stall_pct = (mem_stall / max(total_cycles, 1)) * 100.0
+    if mem_stall_pct >= 15.0:
+        notes.append(
+            {
+                "severity": "critical" if mem_stall_pct >= 30.0 else "warning",
+                "code": "MEMORY_QUEUE_FULL",
+                "title": f"内存指令发射受阻 {mem_stall_pct:.1f}%",
+                "title_en": f"Memory Instructions Blocked at Issue {mem_stall_pct:.1f}%",
+                "detail": (
+                    "Load/Store 发不出去，说明请求队列已满。先减少在途请求："
+                    "缩小每个 Wave 的 Tile，或用 `waves_per_eu` 限制并发；"
+                    "同时检查每行访问是否填满一条 cache line。"
+                ),
+                "detail_en": (
+                    "Loads and stores cannot issue because the request queue is full. Reduce "
+                    "requests in flight (smaller tile per wave, or cap waves with "
+                    "`waves_per_eu`) and check that each row fills a whole cache line."
+                ),
+            }
+        )
+
     # 1. Exposed waitcnt bottleneck
     wait_lines = sorted(
         [r for r in isa_lines if r["kind"] == "wait" and r["nonhidden_latency"] > 0],
@@ -802,12 +821,14 @@ def build_microarch_diagnoses(
                 "detail": (
                     f"最热等待指令在 ISA #{top['line']}{src_hint}: `{top['inst']}` "
                     f"(Nonhidden {top['nonhidden_latency']:,} cyc, Stall {top['stall']:,} cyc)。"
-                    "建议将 `s_waitcnt` 后移、放宽计数阈值（如 `vmcnt(1)`）或增加双缓冲预取。"
+                    "先算实际带宽：已接近硬件上限时这段等待消不掉；"
+                    "离上限还远，再考虑后移 `s_waitcnt` 或提前预取。"
                 ),
                 "detail_en": (
                     f"Hottest wait at ISA #{top['line']}{src_hint}: `{top['inst']}` "
                     f"(Nonhidden {top['nonhidden_latency']:,} cyc, Stall {top['stall']:,} cyc). "
-                    "Defer waitcnt, relax counter threshold (e.g. vmcnt(1)), or overlap prefetch."
+                    "Compare achieved bandwidth with the hardware limit first: near the limit "
+                    "this wait cannot be removed; far below it, defer the wait or prefetch."
                 ),
             }
         )
@@ -831,7 +852,7 @@ def build_microarch_diagnoses(
                 ),
             }
         )
-    elif stall_pct >= 35.0:
+    elif stall_pct >= 35.0 and mem_stall_pct < 15.0:
         notes.append(
             {
                 "severity": "warning",
@@ -841,12 +862,12 @@ def build_microarch_diagnoses(
                     f"High Exposed Stall ({stall_pct:.1f}% stall, {hidden_pct:.1f}% hidden)"
                 ),
                 "detail": (
-                    "Wave 停顿未能被同 SIMD 其他 Wave 或独立管线掩盖，"
-                    "说明并发 Wave 不足或指令级并行 (ILP) 受限。"
+                    "同 SIMD 的其他 Wave 没能填上这些停顿。可能是并发 Wave 不足，"
+                    "也可能是内存带宽已经打满；后一种情况增加并发没有用。"
                 ),
                 "detail_en": (
-                    "Wave stalls are largely unhidden by sibling waves or independent pipes; "
-                    "check active wave occupancy and instruction-level parallelism."
+                    "Sibling waves do not cover these stalls. Either too few waves are active, or "
+                    "memory bandwidth is already saturated, where more waves would not help."
                 ),
             }
         )
@@ -884,21 +905,24 @@ def build_microarch_diagnoses(
         if vgpr_cap <= 6:
             notes.append(
                 {
-                    "severity": "warning",
+                    "severity": "info",
                     "code": "VGPR_OCCUPANCY_LIMIT",
-                    "title": f"VGPR 压力限制占用率 (VGPR={vgprs} → ≤{vgpr_cap}/16 Waves/SIMD)",
+                    "title": f"VGPR 分配量限定并发 (VGPR={vgprs} → ≤{vgpr_cap}/16 Waves/SIMD)",
                     "title_en": (
                         f"VGPR Occupancy Ceiling (VGPR={vgprs} -> <={vgpr_cap}/16 waves/SIMD)"
                     ),
                     "detail": (
-                        f"当前 Kernel 使用 {vgprs} VGPR、{lds_bytes:,} B LDS，"
-                        f"实测峰值活跃 Wave {peak_waves}；尝试降低 Tile 寄存器占用或启用 "
-                        "`num_stages` / `max_vgprs` 约束以提升延迟隐藏能力。"
+                        f"当前 Kernel 分配 {vgprs} VGPR、{lds_bytes:,} B LDS，"
+                        f"实测峰值活跃 Wave {peak_waves}。计算受限时可降低寄存器占用来提高并发；"
+                        "带宽受限时较低的并发往往更好。`waves_per_eu` 会主动垫高分配量，"
+                        "真实用量看汇编里的 `.vgpr_count`。"
                     ),
                     "detail_en": (
                         f"Kernel allocates {vgprs} VGPRs and {lds_bytes:,} B LDS "
-                        f"(observed peak {peak_waves} waves). Reducing register pressure can "
-                        "increase concurrent waves per SIMD."
+                        f"(observed peak {peak_waves} waves). Lower register use raises "
+                        "concurrency, which helps compute-bound kernels but not bandwidth-bound "
+                        "ones. `waves_per_eu` pads this number on purpose; see `.vgpr_count` in "
+                        "the assembly for real use."
                     ),
                 }
             )
@@ -1024,8 +1048,7 @@ def diff_kernel_overviews(
     duration_speedup = _speedup(bmeta.get("duration_ns"), cmeta.get("duration_ns"))
 
     all_pipes = sorted(
-        set((bs.get("pipe_breakdown") or {}).keys())
-        | set((cs.get("pipe_breakdown") or {}).keys())
+        set((bs.get("pipe_breakdown") or {}).keys()) | set((cs.get("pipe_breakdown") or {}).keys())
     )
     pipe_diffs: list[dict[str, Any]] = []
     for p in all_pipes:
@@ -1141,6 +1164,7 @@ def diff_kernel_overviews(
             "cand_stall_pct": cs["stall_pct"],
             "base_peak_waves": bs["peak_waves"],
             "cand_peak_waves": cs["peak_waves"],
+            "traced_ses": bs.get("traced_ses") or [],
             "base_vgpr": bmeta.get("vgpr_count"),
             "cand_vgpr": cmeta.get("vgpr_count"),
             "base_lds": bmeta.get("lds_size"),

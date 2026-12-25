@@ -10,7 +10,7 @@
 import { apiJson } from "../api.js";
 import { disposeChartsIn, escapeHtml, initChart } from "../charts.js";
 import { getLang, t } from "../i18n.js";
-import { KernelWaveCanvas } from "../kernel_wave_canvas.js";
+import { KernelWaveCanvas, STALL_STYLES, TOKEN_PALETTE, stallLegendHtml } from "../kernel_wave_canvas.js";
 
 function getChartTheme() {
   const cs = getComputedStyle(document.documentElement);
@@ -41,16 +41,16 @@ const KIND_LABELS = {
 };
 
 const KIND_BAR_COLORS = {
-  matrix: "#10b981",
-  vector: "#22c55e",
-  memory: "#38bdf8",
-  lds: "#fb923c",
-  scalar_memory: "#eab308",
-  scalar_alu: "#86efac",
-  branch: "#a855f7",
-  wait: "#94a3b8",
-  control: "#f43f5e",
-  scratch: "#fb7185",
+  matrix: TOKEN_PALETTE[13].color,
+  vector: TOKEN_PALETTE[6].color,
+  memory: TOKEN_PALETTE[3].color,
+  lds: TOKEN_PALETTE[5].color,
+  scalar_memory: TOKEN_PALETTE[1].color,
+  scalar_alu: TOKEN_PALETTE[2].color,
+  branch: TOKEN_PALETTE[7].color,
+  wait: "#f59e0b",
+  control: TOKEN_PALETTE[9].color,
+  scratch: "#be123c",
   other: "#64748b",
   file: "#0ea5e9",
   source_line: "#6366f1",
@@ -255,6 +255,14 @@ export async function mountKernelLab(container, ctx) {
   let activeOverview = null;
   let activeWave = null;
   let waveCanvas = null;
+  let abCanvases = [];
+  let abSeq = 0;
+  const seScope = (ses) => (ses?.length ? `${t("kl_peak_scope")} SE${ses.join("/SE")}` : "");
+  const destroyAb = () => {
+    abSeq += 1;
+    abCanvases.forEach((c) => c.destroy());
+    abCanvases = [];
+  };
   let pollTimer = null;
   let destroyed = false;
 
@@ -785,6 +793,7 @@ export async function mountKernelLab(container, ctx) {
   // Dedicated Single-Kernel A/B Microarchitecture Diff Page
   // -------------------------------------------------------------------------
   function renderKernelDiffPage() {
+    destroyAb();
     if (waveCanvas) {
       waveCanvas.destroy();
       waveCanvas = null;
@@ -839,12 +848,12 @@ export async function mountKernelLab(container, ctx) {
           <h3>${escapeHtml(t("kl_diff_select_title"))}</h3>
           <span class="hint">${escapeHtml(t("kl_diff_select_hint"))}</span>
         </div>
-        <div class="form-row">
-          <label style="flex:1;">
+        <div class="kl-diff-form">
+          <label>
             <span>${escapeHtml(t("lab_base"))}</span>
             <select id="kl-diff-base" class="mono">${optHtml(draft.diffBaseKey)}</select>
           </label>
-          <label style="flex:1;">
+          <label>
             <span>${escapeHtml(t("lab_cand"))}</span>
             <select id="kl-diff-cand" class="mono">${optHtml(draft.diffCandKey)}</select>
           </label>
@@ -881,6 +890,7 @@ export async function mountKernelLab(container, ctx) {
             candidate_dispatch_key: cdk,
           }),
         });
+        draft.lastDiffKeys = [draft.diffBaseKey, draft.diffCandKey];
         paintKernelDiffResult(resEl, draft.lastDiff);
       } catch (err) {
         resEl.innerHTML = "";
@@ -896,6 +906,78 @@ export async function mountKernelLab(container, ctx) {
     }
   }
 
+  async function paintAbTimeline(resEl, keys) {
+    destroyAb();
+    const seq = abSeq;
+    const host = resEl.querySelector("#kl-ab-host");
+    if (!host || !keys) return;
+    try {
+      const sides = await Promise.all(
+        keys.map(async (key) => {
+          const [cid, dk] = key.split("::");
+          const base = `/api/kernel-lab/captures/${encodeURIComponent(cid)}/dispatches/${encodeURIComponent(dk)}`;
+          const ov = await apiJson(`${base}/overview`);
+          const w = ov.default_wave;
+          if (!w) return null;
+          const wave = await apiJson(`${base}/wave?se=${w.se}&simd=${w.simd}&slot=${w.slot}&wid=${w.wid}&time_mix=1`);
+          const isaMap = new Map((ov.isa_lines || []).map((r) => [r.line, r]));
+          const name = captures.find((c) => c.capture_id === cid)?.name || ov.short_name;
+          const covered = (wave.clock_covered ?? wave.clock_max) - wave.clock_min;
+          return { wave, isaMap, name, covered, mix: wave.time_mix };
+        })
+      );
+      if (seq !== abSeq || destroyed) return;
+      if (sides.some((x) => !x)) {
+        host.innerHTML = `<div class="empty-state">${escapeHtml(t("kl_no_waves"))}</div>`;
+        return;
+      }
+      // A truncated side is complete only up to clock_covered. Cut both sides there, so
+      // that equal width means equal time and neither side looks shorter than it was.
+      const truncated = sides.filter((x) => x.wave.waves_omitted);
+      const sharedSpan = truncated.length
+        ? Math.min(...truncated.map((x) => x.covered))
+        : Math.max(...sides.map((x) => x.covered));
+      const maxLife = Math.max(...sides.map((x) => x.mix.life), 1);
+      const seg = (k, v, life) => {
+        const pct = (v / maxLife) * 100;
+        const bg = k === "other" ? "rgba(34,197,94,0.45)" : `rgba(${STALL_STYLES[k].rgb},0.5)`;
+        const label = k === "other" ? t("kl_mix_other") : t(`kw_stall_${k}`);
+        const share = `${Math.round((v / life) * 100)}%`;
+        return `<div class="kl-mix-seg" style="width:${pct}%;background:${bg};" title="${escapeHtml(label)}: ${fmtInt(Math.round(v))} cyc (${share})">${pct > 16 ? `${escapeHtml(label)} ${share}` : pct > 5 ? share : ""}</div>`;
+      };
+      host.innerHTML = `
+        <div class="card" style="margin-top:12px;">
+          <div class="card-header"><h3>${escapeHtml(t("kl_ab_title"))}</h3><span class="hint">${escapeHtml(t("kl_ab_hint"))}</span></div>
+          <div class="kw-legend" style="margin-bottom:8px;">${stallLegendHtml()}</div>
+          ${sides
+            .map(
+              (x, i) => `<div class="kl-ab-row">
+                <div class="kl-ab-head"><span class="kl-ab-tag">${i ? "B" : "A"}</span><span>${escapeHtml(x.name)}</span><span class="muted mono">${truncated.length ? `${escapeHtml(t("kl_ab_window"))} ${fmtInt(sharedSpan)} cyc` : `${fmtInt(x.covered)} cyc`} · ${fmtInt(x.wave.waves_total)} waves</span></div>
+                <div class="kl-ab-canvas"></div>
+              </div>`
+            )
+            .join("")}
+        </div>
+        <div class="card" style="margin-top:12px;">
+          <div class="card-header"><h3>${escapeHtml(t("kl_mix_title"))}</h3><span class="hint">${escapeHtml(t("kl_mix_hint"))}</span></div>
+          <div class="kl-mix">
+            ${sides
+              .map(
+                (x, i) => `<span class="kl-ab-tag">${i ? "B" : "A"}</span>
+                <div class="kl-mix-bar">${["issue", "wait", "barrier", "other"].map((k) => seg(k, x.mix[k], x.mix.life)).join("")}</div>
+                <span class="mono">${fmtInt(Math.round(x.mix.life))} cyc</span>`
+              )
+              .join("")}
+          </div>
+        </div>`;
+      host.querySelectorAll(".kl-ab-canvas").forEach((el, i) => {
+        abCanvases.push(new KernelWaveCanvas(el, sides[i].wave, sides[i].isaMap, { mode: "cu", sharedSpan }));
+      });
+    } catch (err) {
+      if (seq === abSeq) host.innerHTML = `<div class="muted mono" style="color:var(--red);">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
   function paintKernelDiffResult(resEl, d) {
     disposeChartsIn(resEl);
     const m = d.metrics;
@@ -906,20 +988,20 @@ export async function mountKernelLab(container, ctx) {
 
     resEl.innerHTML = `
       <div class="kpi-grid kpi-grid-5" style="margin-top:12px;">
+        <div class="kpi-card kpi-card-main">
+          <div class="kpi-label">${escapeHtml(t("kl_diff_kpi_duration"))}</div>
+          <div class="kpi-value" style="color:${spColor(d.duration_speedup)};">${d.duration_speedup != null ? `${d.duration_speedup}x` : "—"}</div>
+          <div class="kpi-sub">${fmtDurationNs(m.base_duration_ns)} → ${fmtDurationNs(m.cand_duration_ns)}</div>
+        </div>
         <div class="kpi-card">
-          <div class="kpi-label">Nonhidden Speedup</div>
+          <div class="kpi-label" title="${escapeHtml(t("kl_diff_kpi_sum_tip"))}">Nonhidden (Σ waves)</div>
           <div class="kpi-value" style="color:${spColor(d.nonhidden_speedup)};">${d.nonhidden_speedup != null ? `${d.nonhidden_speedup}x` : "—"}</div>
           <div class="kpi-sub">${fmtInt(m.base_nonhidden)} → ${fmtInt(m.cand_nonhidden)} cyc</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label">Total Cycles Speedup</div>
+          <div class="kpi-label" title="${escapeHtml(t("kl_diff_kpi_sum_tip"))}">Total (Σ waves)</div>
           <div class="kpi-value" style="color:${spColor(d.total_speedup)};">${d.total_speedup != null ? `${d.total_speedup}x` : "—"}</div>
           <div class="kpi-sub">${fmtInt(m.base_total)} → ${fmtInt(m.cand_total)} cyc</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">HW Duration Speedup</div>
-          <div class="kpi-value" style="color:${spColor(d.duration_speedup)};">${d.duration_speedup != null ? `${d.duration_speedup}x` : "—"}</div>
-          <div class="kpi-sub">${fmtDurationNs(m.base_duration_ns)} → ${fmtDurationNs(m.cand_duration_ns)}</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label">Hidden % / Stall %</div>
@@ -929,15 +1011,18 @@ export async function mountKernelLab(container, ctx) {
         <div class="kpi-card">
           <div class="kpi-label">VGPR / LDS / Peak Waves</div>
           <div class="kpi-value">${m.base_vgpr ?? "—"} → ${m.cand_vgpr ?? "—"}V</div>
-          <div class="kpi-sub">LDS ${fmtBytes(m.base_lds)} → ${fmtBytes(m.cand_lds)} · ${m.base_peak_waves}→${m.cand_peak_waves}w</div>
+          <div class="kpi-sub">LDS ${fmtBytes(m.base_lds)} → ${fmtBytes(m.cand_lds)} </div>
+          <div class="kpi-sub" title="${escapeHtml(seScope(m.traced_ses))}">${m.base_peak_waves} → ${m.cand_peak_waves} waves${m.traced_ses?.length ? ` (SE${m.traced_ses.join(",")})` : ""}</div>
         </div>
       </div>
+
+      <div id="kl-ab-host"></div>
 
       <div class="grid-2" style="margin-top:12px;">
         <div class="card">
           <div class="card-header">
             <h3>${escapeHtml(t("kl_diff_pipe_title"))}</h3>
-            <span class="hint">Nonhidden Cycles Δ (负数=加速)</span>
+            <span class="hint">${escapeHtml(t("kl_diff_pipe_hint"))}</span>
           </div>
           <div id="kl-diff-pipe-chart" class="chart-box" style="height:250px;"></div>
         </div>
@@ -1044,6 +1129,8 @@ export async function mountKernelLab(container, ctx) {
       }, 1500);
     });
 
+    paintAbTimeline(resEl, draft.lastDiffKeys);
+
     // Diverging pipe delta bar chart
     const chEl = resEl.querySelector("#kl-diff-pipe-chart");
     const chart = initChart(chEl);
@@ -1059,10 +1146,14 @@ export async function mountKernelLab(container, ctx) {
           borderColor: c.axis,
           textStyle: { color: c.text, fontFamily: "Maple Mono, monospace", fontSize: 11.5 },
         },
-        grid: { left: 78, right: 24, top: 14, bottom: 28 },
+        grid: { left: 78, right: 34, top: 14, bottom: 28 },
         xAxis: {
           type: "value",
-          axisLabel: { color: c.label },
+          splitNumber: 4,
+          axisLabel: {
+            color: c.label,
+            formatter: (v) => (Math.abs(v) >= 1e6 ? `${v / 1e6}M` : Math.abs(v) >= 1e3 ? `${v / 1e3}k` : v),
+          },
           splitLine: { lineStyle: { color: c.grid } },
         },
         yAxis: {
@@ -1241,7 +1332,7 @@ export async function mountKernelLab(container, ctx) {
             <span class="muted mono" style="font-size:11px;" title="${escapeHtml(ov.kernel_name)}">${escapeHtml(ov.short_name)}</span>
           </div>
         `
-        : `<div class="kl-dispatch-bar"><span class="badge">gfx${ov.gfxip || "?"}</span><strong class="mono" style="font-size:12.5px;overflow-wrap:anywhere;">${escapeHtml(ov.kernel_name)}</strong></div>`;
+        : `<div class="kl-dispatch-bar"><span class="badge">gfx${ov.gfxip || "?"}</span><strong class="mono kl-kernel-name" title="${escapeHtml(ov.kernel_name)}">${escapeHtml(ov.kernel_name)}</strong></div>`;
 
     const diagHtml = (ov.diagnoses || []).length
       ? `<div class="kl-diag-row">${ov.diagnoses
@@ -1301,6 +1392,7 @@ export async function mountKernelLab(container, ctx) {
         <div class="kpi-card">
           <div class="kpi-label">${escapeHtml(t("kl_kpi_occ"))}</div>
           <div class="kpi-value">${fmtInt(sum.peak_waves)} waves</div>
+          <div class="kpi-sub">${escapeHtml(seScope(sum.traced_ses))}</div>
           <div class="kpi-sub">Traced ${sum.wave_count} waves · ${sum.isa_line_count} ISA lines</div>
         </div>
       </div>
@@ -2388,6 +2480,7 @@ export async function mountKernelLab(container, ctx) {
   return {
     onThemeChange() {
       if (waveCanvas) waveCanvas.refreshTheme();
+      abCanvases.forEach((c) => c.refreshTheme());
       if (klPage === "diff" && draft.lastDiff) {
         const resEl = workspaceEl.querySelector("#kl-diff-result");
         if (resEl) paintKernelDiffResult(resEl, draft.lastDiff);
@@ -2397,6 +2490,7 @@ export async function mountKernelLab(container, ctx) {
     },
     destroy() {
       destroyed = true;
+      destroyAb();
       stopPolling();
       if (waveCanvas) {
         waveCanvas.destroy();

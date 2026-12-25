@@ -310,6 +310,7 @@ def build_kernel_router() -> APIRouter:
         simd: int = Query(default=0, ge=0),
         slot: int = Query(default=0, ge=0),
         wid: int = Query(default=0, ge=0),
+        time_mix: bool = Query(default=False),
     ) -> dict[str, Any]:
         state = _state(request)
         cap = state.store.get_kernel_capture(capture_id)
@@ -324,6 +325,7 @@ def build_kernel_router() -> APIRouter:
                 simd=simd,
                 slot=slot,
                 wid=wid,
+                with_time_mix=time_mix,
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

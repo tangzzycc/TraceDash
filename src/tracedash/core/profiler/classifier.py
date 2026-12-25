@@ -5,8 +5,11 @@ from __future__ import annotations
 import re
 
 KERNEL_CATEGORIES: tuple[str, ...] = (
+    "LoRA",
     "GEMM / MatMul",
+    "MoE",
     "Attention",
+    "Hyper Connection",
     "Convolution",
     "Triton Custom",
     "Norm & Elementwise",
@@ -16,6 +19,12 @@ KERNEL_CATEGORIES: tuple[str, ...] = (
 )
 
 _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # Fused graph kernels embed the names of neighbouring ops; match them first.
+    ("Norm & Elementwise", re.compile(r"^triton_(red|poi|per)_fused", re.I)),
+    ("LoRA", re.compile(r"^_?(rdna_|fused_moe_|prepare_uniform_)?lora_", re.I)),
+    ("MoE", re.compile(r"(^|::)_?(moe_w4a8|moe_q4|moe_gptq|fused_moe)|moe::", re.I)),
+    ("Hyper Connection", re.compile(r"^_?(hc_|grouped_gemma_rmsnorm)", re.I)),
+    ("Attention", re.compile(r"_qsa_|topKPerRow|rdna_decode_attn|fused_recurrent_gated|_gdn_mtp_update", re.I)),
     (
         "Collective Comm",
         re.compile(r"nccl|rccl|all_?reduce|all_?gather|reduce_?scatter|broadcast_kernel", re.I),
@@ -35,7 +44,8 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"flash_?attn|fmha|attn_fwd|attn_bwd|sdpa|paged_?attention|aotriton.*attn|"
             r"fused_attention|xformers|flashinfer|mla_|short_kv|gdn_.*attn|"
-            r"gdn_chunked|gated_delta_rule|chunk_gated_delta",
+            r"gdn_chunked|gated_delta_rule|chunk_gated_delta|unified_attention|"
+            r"rdna::(decode|prefill)|^attn_fwd",
             re.I,
         ),
     ),
@@ -52,7 +62,7 @@ _RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         "GEMM / MatMul",
         re.compile(
             r"cijk_|rocblas|cublas|cutlass|gemm(?!a)|gemv|matmul|wvsplitk|wmma|mfma|"
-            r"bmm_|addmm|marlin|awq|gptq|fp8_scaled_mm|ck::tensor_operation.*gemm",
+            r"bmm_|addmm|w4a16|marlin|awq|gptq|fp8_scaled_mm|ck::tensor_operation.*gemm",
             re.I,
         ),
     ),

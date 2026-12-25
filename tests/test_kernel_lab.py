@@ -15,6 +15,7 @@ from tracedash.core.kernel_lab.analysis import (
     TOKEN_ID_VALU,
     TOKEN_ID_VMEM,
     apply_custom_token_type,
+    build_microarch_diagnoses,
     build_waitcnt_dependencies,
     classify_isa_mnemonic,
     compute_hidden_latency_for_simd,
@@ -74,16 +75,40 @@ def _make_synthetic_att_dir(root: Path) -> Path:
         [".LBB0_1:", 0, 1, "", 1, 4100, 0, 0, 0, 0],
         [
             "buffer_load_b128 v[0:3], v4, s[0:3], 0 offen",
-            0, 2, "/tmp/demo_kernel.py:3", 1, 4104, 2, 20, 0, 0,
+            0,
+            2,
+            "/tmp/demo_kernel.py:3",
+            1,
+            4104,
+            2,
+            20,
+            0,
+            0,
         ],
         ["s_waitcnt vmcnt(0)", 0, 3, "/tmp/demo_kernel.py:3", 1, 4112, 2, 160, 150, 0],
         [
             "v_wmma_f32_16x16x16_bf16 v[8:15], v[0:7], v[0:7], v[8:15]",
-            0, 4, "/tmp/demo_kernel.py:4", 1, 4116, 2, 80, 0, 0,
+            0,
+            4,
+            "/tmp/demo_kernel.py:4",
+            1,
+            4116,
+            2,
+            80,
+            0,
+            0,
         ],
         [
             "global_store_b128 v[4:5], v[8:11], off",
-            0, 5, "/tmp/demo_kernel.py:5", 1, 4124, 2, 20, 0, 0,
+            0,
+            5,
+            "/tmp/demo_kernel.py:5",
+            1,
+            4124,
+            2,
+            20,
+            0,
+            0,
         ],
     ]
     (disp / "code.json").write_text(
@@ -369,3 +394,41 @@ def test_occupancy_limiter_and_kernel_ab_diff_and_standalone_boot(tmp_path: Path
         assert "Single-Kernel Microarch Diff" in body["markdown"]
 
 
+def test_wave_view_keeps_concurrent_slots_when_capped(tmp_path: Path) -> None:
+    disp = _make_synthetic_att_dir(tmp_path)
+    fn = json.loads((disp / "filenames.json").read_text(encoding="utf-8"))
+    slots = fn["wave_filenames"]["0"]["0"]
+    # Slot 0 runs three more waves after the first pair has finished.
+    for i in range(1, 4):
+        slots["0"][str(i)] = ["se0_sm0_sl0_wv0.json", 100 + 300 * i, 320 + 300 * i]
+    (disp / "filenames.json").write_text(json.dumps(fn), encoding="utf-8")
+
+    view = load_dispatch_wave(disp, se=0, simd=0, slot=0, wid=0, max_waves=2, with_time_mix=True)
+
+    assert [(w["slot"], w["wid"]) for w in view["lanes"]] == [(0, 0), (1, 0)]
+    assert view["waves_total"] == 5
+    assert view["waves_omitted"] == 3
+    assert view["clock_covered"] == 400
+    # Slot 0 waves (x4) wait 10 cycles on s_waitcnt, the slot 1 wave waits 80.
+    assert view["time_mix"]["wait"] == (4 * 10 + 80) / 5
+
+
+def test_overview_reports_traced_shader_engines(tmp_path: Path) -> None:
+    ov = load_dispatch_overview(_make_synthetic_att_dir(tmp_path))
+    assert ov["summary"]["traced_ses"] == [0]
+
+
+def test_blocked_memory_issue_is_not_diagnosed_as_too_few_waves() -> None:
+    notes = build_microarch_diagnoses(
+        gfxip=11,
+        isa_lines=[],
+        pipe_breakdown={"memory": {"latency": 500, "stall": 400}},
+        total_cycles=1000,
+        total_nonhidden=1000,
+        total_stall=450,
+        kernel_meta={"vgpr_count": 96},
+        peak_waves=640,
+    )
+    codes = [n["code"] for n in notes]
+    assert "MEMORY_QUEUE_FULL" in codes
+    assert "LOW_LATENCY_HIDING" not in codes

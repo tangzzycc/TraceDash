@@ -30,6 +30,7 @@ from tracedash.core.profiler import (
     analyze_chrome_trace,
     build_trace_timeline,
     diff_trace_reports,
+    representative_step,
 )
 from tracedash.core.profiler.orchestrator import (
     _is_frontend_trace,
@@ -800,6 +801,22 @@ def build_router() -> APIRouter:
         timeline["capture_window_ms"] = capture_window
         timeline["hardware_aligned"] = bool(hw_window and capture_window)
         return timeline
+
+    @router.get("/api/profiles/{profile_id}/step")
+    async def get_profile_step(
+        profile_id: str, request: Request, label: str | None = Query(default=None)
+    ) -> dict[str, Any]:
+        """One representative engine step with its kernels, for side-by-side lanes."""
+        rec = _state(request).store.get_profile_run(profile_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Profile run not found")
+        _, target = _resolve_artifact(rec, None)
+        if target is None:
+            raise HTTPException(status_code=404, detail="Trace file no longer exists on disk")
+        step = await asyncio.to_thread(representative_step, target, label)
+        if step is None:
+            raise HTTPException(status_code=422, detail="Trace has no vLLM step annotations")
+        return step
 
     @router.post("/api/profiles/import")
     async def import_trace(

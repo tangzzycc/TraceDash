@@ -440,6 +440,7 @@ def _parse_occupancy(dispatch_dir: Path) -> dict[str, Any]:
             "by_se": {},
             "by_kernel": {},
             "peak_waves": 0,
+            "traced_ses": [],
             "dispatches": {},
             "global_view": {"clock_min": 0, "clock_max": 0, "lanes": [], "tail_pct": 0.0},
         }
@@ -553,6 +554,7 @@ def _parse_occupancy(dispatch_dir: Path) -> dict[str, Any]:
         "by_se": by_se,
         "by_kernel": by_kernel,
         "peak_waves": peak_waves,
+        "traced_ses": sorted(int(k[2:]) for k in by_se),
         "dispatches": dispatches,
         "global_view": {
             "clock_min": g_min or 0,
@@ -831,9 +833,11 @@ def load_dispatch_overview(dispatch_dir: Path) -> dict[str, Any]:
         snap_name = snap_map.get(sf)
         if snap_name and (dispatch_dir / snap_name).is_file():
             try:
-                text_lines = (dispatch_dir / snap_name).read_text(
-                    encoding="utf-8", errors="replace"
-                ).splitlines()
+                text_lines = (
+                    (dispatch_dir / snap_name)
+                    .read_text(encoding="utf-8", errors="replace")
+                    .splitlines()
+                )
             except OSError:
                 text_lines = []
         elif Path(sf).is_file():
@@ -866,6 +870,16 @@ def load_dispatch_overview(dispatch_dir: Path) -> dict[str, Any]:
             "lines": rendered_lines,
         }
 
+    # The UI opens the first source: put the kernel's own hottest file before library code.
+    source_list = sorted(
+        sources_out.values(),
+        key=lambda s: (
+            not s["has_text"],
+            "site-packages" in s["path"] or s["path"].startswith("<"),
+            -sum(st["nonhidden"] for st in src_agg.get(s["path"], {}).values()),
+        ),
+    )
+
     occupancy = _parse_occupancy(dispatch_dir)
     occupancy_limits = compute_occupancy_limits(gfxip, kernel_meta)
     wave_states = _parse_wave_states(dispatch_dir)
@@ -882,9 +896,7 @@ def load_dispatch_overview(dispatch_dir: Path) -> dict[str, Any]:
         peak_waves=occupancy["peak_waves"],
     )
 
-    wave_count = sum(
-        len(sl["waves"]) for g in wave_hierarchy for sl in g["slots"]
-    )
+    wave_count = sum(len(sl["waves"]) for g in wave_hierarchy for sl in g["slots"])
     default_wave = None
     if wave_hierarchy and wave_hierarchy[0]["slots"] and wave_hierarchy[0]["slots"][0]["waves"]:
         g0 = wave_hierarchy[0]
@@ -943,13 +955,14 @@ def load_dispatch_overview(dispatch_dir: Path) -> dict[str, Any]:
             "stall_pct": round((total_stall / max(total_cycles, 1)) * 100.0, 1),
             "total_idle": total_idle,
             "peak_waves": occupancy["peak_waves"],
+            "traced_ses": occupancy["traced_ses"],
             "pipe_breakdown": dict(pipe_breakdown),
             "has_source_correlation": any(s["has_text"] for s in sources_out.values()),
             "waitcnt_edge_count": len(first_wave_waitcnt),
         },
         "diagnoses": diagnoses,
         "isa_lines": isa_lines,
-        "sources": list(sources_out.values()),
+        "sources": source_list,
         "hotspot": hotspot,
         "flamegraph": flamegraph,
         "occupancy": occupancy,
@@ -966,6 +979,35 @@ def load_dispatch_overview(dispatch_dir: Path) -> dict[str, Any]:
     return result
 
 
+def _blocked_on(instruction: str) -> str:
+    mnemonic = instruction_mnemonic(instruction)
+    if mnemonic.startswith("s_barrier"):
+        return "barrier"
+    return "wait" if mnemonic.startswith("s_wait") else "issue"
+
+
+def _wave_time_mix(
+    dispatch_dir: Path,
+    entries: list[tuple[int, int, int, str, int]],
+    code_by_line: dict[int, str],
+) -> dict[str, float]:
+    kind_by_line = {ln: _blocked_on(inst) for ln, inst in code_by_line.items()}
+    totals = {"issue": 0, "wait": 0, "barrier": 0}
+    life = 0
+    for begin, _slot, _wid, fname, end in entries:
+        life += end - begin
+        _raw, tokens = _load_wave_tokens(dispatch_dir / fname, code_by_line)
+        for _clk, _ttype, stall, cyc, ln in tokens:
+            kind = kind_by_line.get(ln, "issue")
+            # Waiting instructions do no work, so all of their cycles count as waiting.
+            totals[kind] += stall if kind == "issue" else max(stall, cyc)
+    n = max(1, len(entries))
+    mix = {k: v / n for k, v in totals.items()}
+    mix["life"] = life / n
+    mix["other"] = max(0.0, mix["life"] - sum(totals.values()) / n)
+    return {k: round(v, 1) for k, v in mix.items()}
+
+
 def load_dispatch_wave(
     dispatch_dir: Path,
     *,
@@ -974,8 +1016,14 @@ def load_dispatch_wave(
     slot: int,
     wid: int,
     max_tokens_per_wave: int = 24000,
+    max_waves: int = 96,
+    with_time_mix: bool = False,
 ) -> dict[str, Any]:
-    """Load target wave + sibling waves on (SE, SIMD) for CU / Pipe Utilization Canvas."""
+    """Load target wave + earliest sibling waves on (SE, SIMD) for the wave canvas.
+
+    ``with_time_mix`` also reads every wave of the SIMD, not only the drawn ones, and
+    returns the average wave lifetime split by what the wave was blocked on.
+    """
     dispatch_dir = Path(dispatch_dir).resolve()
     fn = _safe_load_json(dispatch_dir / "filenames.json")
     if not isinstance(fn, dict):
@@ -1001,77 +1049,79 @@ def load_dispatch_wave(
     target_begin = 0
     target_end = 0
 
-    for sl_str in sorted(sm_d.keys(), key=lambda x: int(x) if x.isdigit() else 0):
-        cur_slot = int(sl_str)
-        sl_d = sm_d[sl_str]
-        if not isinstance(sl_d, dict):
+    # Pick siblings by start time, not slot order: filling the cap slot by slot let
+    # Slot 0 use all of it and hid every other slot that ran at the same time.
+    entries: list[tuple[int, int, int, str, int]] = []
+    for sl_str, sl_d in sm_d.items():
+        if not sl_str.isdigit() or not isinstance(sl_d, dict):
             continue
-        for wid_str in sorted(sl_d.keys(), key=lambda x: int(x) if x.isdigit() else 0):
-            cur_wid = int(wid_str)
-            entry = sl_d[wid_str]
-            if not isinstance(entry, list) or len(entry) < 3:
-                continue
-            fname, w_begin, w_end = str(entry[0]), int(entry[1]), int(entry[2])
-            is_target = cur_slot == slot and cur_wid == wid
-            # Load target wave + up to 16 sibling waves on same (SE, SIMD)
-            if not is_target and len(lanes) >= 16:
-                continue
-            wv_raw, tokens = _load_wave_tokens(dispatch_dir / fname, code_by_line)
-            if cu_id < 0 and "cu" in wv_raw:
-                cu_id = int(wv_raw["cu"])
-            if is_target:
-                target_begin = w_begin
-                target_end = w_end
-                target_waitcnt = build_waitcnt_dependencies(
-                    tokens, code_by_line, wv_raw.get("waitcnt")
+        for wid_str, entry in sl_d.items():
+            if wid_str.isdigit() and isinstance(entry, list) and len(entry) >= 3:
+                entries.append(
+                    (int(entry[1]), int(sl_str), int(wid_str), str(entry[0]), int(entry[2]))
                 )
+    entries.sort()
+    target_entry = [e for e in entries if e[1] == slot and e[2] == wid]
+    siblings = [e for e in entries if e[1] != slot or e[2] != wid]
+    chosen = target_entry + siblings[: max(0, max_waves - len(target_entry))]
+    waves_omitted = len(entries) - len(chosen)
+    # Up to this clock the view is complete; later it misses the omitted waves.
+    clock_covered = siblings[len(chosen) - len(target_entry)][0] if waves_omitted else None
 
-            # Attach per-line loop iteration index to every token
-            iter_counter: dict[int, int] = defaultdict(int)
-            packed_tokens: list[list[int]] = []
-            stride = (
-                max(1, len(tokens) // max_tokens_per_wave)
-                if len(tokens) > max_tokens_per_wave
-                else 1
-            )
-            for idx, (clk, ttype, stall, cyc, ln) in enumerate(tokens):
-                it = iter_counter[ln]
-                iter_counter[ln] = it + 1
-                if is_target and len(target_line_iters[ln]) < 256:
-                    target_line_iters[ln].append([clk, cyc, stall])
-                if stride == 1 or idx % stride == 0:
-                    packed_tokens.append([clk, ttype, stall, cyc, ln, it])
+    for w_begin, cur_slot, cur_wid, fname, w_end in sorted(chosen):
+        is_target = cur_slot == slot and cur_wid == wid
+        wv_raw, tokens = _load_wave_tokens(dispatch_dir / fname, code_by_line)
+        if cu_id < 0 and "cu" in wv_raw:
+            cu_id = int(wv_raw["cu"])
+        if is_target:
+            target_begin = w_begin
+            target_end = w_end
+            target_waitcnt = build_waitcnt_dependencies(tokens, code_by_line, wv_raw.get("waitcnt"))
 
-            # Pack wave state timeline [[state, duration], ...]
-            raw_tl = wv_raw.get("timeline") or []
-            packed_tl: list[list[int]] = []
-            tl_clk = w_begin
-            for pair in raw_tl[:8000]:
-                if isinstance(pair, list) and len(pair) >= 2:
-                    st, dur = int(pair[0]), int(pair[1])
-                    packed_tl.append([tl_clk, dur, st])
-                    tl_clk += dur
+        # Attach per-line loop iteration index to every token
+        iter_counter: dict[int, int] = defaultdict(int)
+        packed_tokens: list[list[int]] = []
+        stride = (
+            max(1, len(tokens) // max_tokens_per_wave) if len(tokens) > max_tokens_per_wave else 1
+        )
+        for idx, (clk, ttype, stall, cyc, ln) in enumerate(tokens):
+            it = iter_counter[ln]
+            iter_counter[ln] = it + 1
+            if is_target and len(target_line_iters[ln]) < 256:
+                target_line_iters[ln].append([clk, cyc, stall])
+            if stride == 1 or idx % stride == 0:
+                packed_tokens.append([clk, ttype, stall, cyc, ln, it])
 
-            min_clock = w_begin if min_clock is None else min(min_clock, w_begin)
-            max_clock = w_end if max_clock is None else max(max_clock, w_end)
+        # Pack wave state timeline [[state, duration], ...]
+        raw_tl = wv_raw.get("timeline") or []
+        packed_tl: list[list[int]] = []
+        tl_clk = w_begin
+        for pair in raw_tl[:8000]:
+            if isinstance(pair, list) and len(pair) >= 2:
+                st, dur = int(pair[0]), int(pair[1])
+                packed_tl.append([tl_clk, dur, st])
+                tl_clk += dur
 
-            lanes.append(
-                {
-                    "se": se,
-                    "simd": simd,
-                    "slot": cur_slot,
-                    "wid": cur_wid,
-                    "cu": int(wv_raw.get("cu", cu_id)),
-                    "is_target": is_target,
-                    "label": f"SIMD{simd} · Slot {cur_slot} (W{cur_wid})",
-                    "begin": w_begin,
-                    "end": w_end,
-                    "total_tokens": len(tokens),
-                    "sampled_stride": stride,
-                    "tokens": packed_tokens,
-                    "states": packed_tl,
-                }
-            )
+        min_clock = w_begin if min_clock is None else min(min_clock, w_begin)
+        max_clock = w_end if max_clock is None else max(max_clock, w_end)
+
+        lanes.append(
+            {
+                "se": se,
+                "simd": simd,
+                "slot": cur_slot,
+                "wid": cur_wid,
+                "cu": int(wv_raw.get("cu", cu_id)),
+                "is_target": is_target,
+                "label": f"SIMD{simd} · Slot {cur_slot} (W{cur_wid})",
+                "begin": w_begin,
+                "end": w_end,
+                "total_tokens": len(tokens),
+                "sampled_stride": stride,
+                "tokens": packed_tokens,
+                "states": packed_tl,
+            }
+        )
 
     # Sort target wave to top or preserve slot order (preserve slot order so CU view is clean)
     lanes.sort(key=lambda x: (x["slot"], x["wid"]))
@@ -1100,9 +1150,7 @@ def load_dispatch_wave(
                 pipe_buckets["CTRL"].append([exec_start, ttype, 0, exec_dur, ln, lane["slot"]])
 
     util_lanes = [
-        {"name": pname, "tokens": toks[:18000]}
-        for pname, toks in pipe_buckets.items()
-        if toks
+        {"name": pname, "tokens": toks[:18000]} for pname, toks in pipe_buckets.items() if toks
     ]
 
     return {
@@ -1120,6 +1168,12 @@ def load_dispatch_wave(
         "clock_min": min_clock or 0,
         "clock_max": max_clock or 0,
         "lanes": lanes,
+        "waves_total": len(entries),
+        "waves_omitted": waves_omitted,
+        "clock_covered": clock_covered,
+        "time_mix": (
+            _wave_time_mix(dispatch_dir, entries, code_by_line) if with_time_mix else None
+        ),
         "util_lanes": util_lanes,
         "waitcnt": target_waitcnt,
         "line_iterations": {str(k): v for k, v in target_line_iters.items()},

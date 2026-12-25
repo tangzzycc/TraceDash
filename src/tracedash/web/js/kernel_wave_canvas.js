@@ -3,34 +3,60 @@
  * inspired by ROCm/rocprof-compute-viewer.
  *
  * Supports:
- * - Compute Unit mode (per SIMD-Slot wave tokens + Stall stripe + Wave State strip)
+ * - Compute Unit mode (one row per SIMD slot, successive waves packed on the same row)
+ * - Three stall styles: issue stall (red), s_waitcnt (amber), s_barrier (violet)
+ * - Shared-scale mode (opts.sharedSpan) so two captures can be compared on one time axis
  * - Pipe Utilization mode (per hardware pipe MATRIX/VALU/VMEM/LDS/FLAT/SALU/SMEM)
  * - Wheel/WASD zoom & pan, Shift+drag or Right-drag cycle measurement ruler
  * - Bidirectional ISA line highlighting & loop-iteration jump
  */
 
-const TOKEN_PALETTE = {
+import { t } from "./i18n.js";
+
+// Greens compute, blues memory, pink LDS, greys control flow. Red, amber and violet
+// are reserved for the three stall styles below.
+export const TOKEN_PALETTE = {
   0: { name: "NONE", color: "#64748b" },
-  1: { name: "SMEM", color: "#eab308" },
-  2: { name: "SALU", color: "#86efac" },
-  3: { name: "VMEM", color: "#f59e0b" },
-  4: { name: "FLAT", color: "#38bdf8" },
-  5: { name: "LDS", color: "#fb923c" },
+  1: { name: "SMEM", color: "#06b6d4" },
+  2: { name: "SALU", color: "#a3e635" },
+  3: { name: "VMEM", color: "#3b82f6" },
+  4: { name: "FLAT", color: "#7dd3fc" },
+  5: { name: "LDS", color: "#ec4899" },
   6: { name: "VALU", color: "#22c55e" },
-  7: { name: "JUMP", color: "#818cf8" },
-  8: { name: "NEXT", color: "#a855f7" },
-  9: { name: "IMMED", color: "#475569" },
-  10: { name: "TRAP", color: "#ef4444" },
+  7: { name: "JUMP", color: "#94a3b8" },
+  8: { name: "NEXT", color: "#64748b" },
+  9: { name: "IMMED", color: "#64748b" },
+  10: { name: "TRAP", color: "#b91c1c" },
   11: { name: "MSG", color: "#94a3b8" },
   12: { name: "BVH", color: "#f43f5e" },
-  13: { name: "MATRIX", color: "#10b981" },
+  13: { name: "MATRIX", color: "#0f766e" },
 };
+
+// A stall means different things depending on the instruction that reports it.
+export const STALL_STYLES = {
+  issue: { rgb: "239, 68, 68", slant: 1 },
+  wait: { rgb: "245, 158, 11", slant: 0 },
+  barrier: { rgb: "139, 92, 246", slant: -1 },
+};
+
+export function stallClass(isa) {
+  const m = isa?.mnemonic || "";
+  if (m.startsWith("s_barrier")) return "barrier";
+  if (m.startsWith("s_wait")) return "wait";
+  return "issue";
+}
+
+// s_barrier / s_waitcnt do no work, so their whole duration is waiting even when
+// rocprofv3 reports it as issue cycles instead of stall cycles.
+export function blockedCycles(kind, stall, cycles) {
+  return kind === "issue" ? stall : Math.max(stall, cycles);
+}
 
 const STATE_COLORS = {
   0: "#475569",
   1: "#64748b", // IDLE
   2: "#22c55e", // EXEC
-  3: "#eab308", // WAIT
+  3: "#f59e0b", // WAIT
   4: "#ef4444", // STALL
 };
 
@@ -81,6 +107,15 @@ function fmtCycles(c) {
   return `${Math.round(c)}`;
 }
 
+export function stallLegendHtml() {
+  return ["issue", "wait", "barrier"]
+    .map(
+      (k) =>
+        `<span class="kw-leg-item" title="${t(`kw_stall_${k}_tip`)}"><span class="kw-swatch kw-swatch-${k}"></span>${t(`kw_stall_${k}`)}</span>`
+    )
+    .join("");
+}
+
 export class KernelWaveCanvas {
   constructor(container, waveData, isaMap, opts = {}) {
     this.container = container;
@@ -90,6 +125,11 @@ export class KernelWaveCanvas {
     this.onSelectToken = opts.onSelectToken || null;
     this.onModeChange = opts.onModeChange || null;
     this.mode = opts.mode || "cu"; // "cu" | "util" | "global"
+    this.sharedSpan = opts.sharedSpan || 0; // cycles; >0 = compact A/B row with a relative axis
+    const windowEnd = this.sharedSpan ? Number(waveData.clock_min || 0) + this.sharedSpan : Infinity;
+    this.slotRows = this._packSlots((waveData.lanes || []).filter((x) => x.begin < windowEnd));
+    this.stallKind = new Map();
+    for (const [ln, isa] of this.isaMap) this.stallKind.set(ln, stallClass(isa));
 
     this.labelW = 168;
     this.rulerH = 28;
@@ -117,12 +157,34 @@ export class KernelWaveCanvas {
 
     this._raf = 0;
     this._destroyed = false;
-    this._stallPattern = null;
+    this._stallPatterns = {};
 
     this._buildDom();
     this._bindEvents();
     this._resize();
     this.render();
+  }
+
+  _packSlots(lanes) {
+    const bySlot = new Map();
+    for (const ln of lanes) {
+      const key = `${ln.simd}:${ln.slot}`;
+      if (!bySlot.has(key)) {
+        bySlot.set(key, { simd: ln.simd, slot: ln.slot, waves: [], tokens: [], states: [], is_target: false });
+      }
+      const row = bySlot.get(key);
+      row.waves.push(ln);
+      if (ln.is_target) row.is_target = true;
+    }
+    const rows = [...bySlot.values()].sort((a, b) => a.simd - b.simd || a.slot - b.slot);
+    for (const row of rows) {
+      row.waves.sort((a, b) => a.begin - b.begin);
+      row.tokens = row.waves.flatMap((x) => x.tokens);
+      row.states = row.waves.flatMap((x) => x.states);
+      row.label = `SIMD${row.simd} · Slot ${row.slot}`;
+      row.sub = `${row.waves.length}w`;
+    }
+    return rows;
   }
 
   _buildDom() {
@@ -148,14 +210,15 @@ export class KernelWaveCanvas {
     this.container.innerHTML = `
       <div class="kw-bar">
         <div class="kw-mode-group">
-          <button class="btn btn-xs ${this.mode === "cu" ? "btn-primary" : "btn-secondary"}" data-kw-mode="cu">Compute Unit (SIMD-Slot)</button>
-          <button class="btn btn-xs ${this.mode === "util" ? "btn-primary" : "btn-secondary"}" data-kw-mode="util">Pipe Utilization (管线气泡)</button>
-          ${hasGlobal ? `<button class="btn btn-xs ${this.mode === "global" ? "btn-primary" : "btn-secondary"}" data-kw-mode="global">Global View (全局跨 SE/CU)</button>` : ""}
+          <button class="btn btn-xs ${this.mode === "cu" ? "btn-primary" : "btn-secondary"}" data-kw-mode="cu">${t("kw_mode_cu")}</button>
+          <button class="btn btn-xs ${this.mode === "util" ? "btn-primary" : "btn-secondary"}" data-kw-mode="util">${t("kw_mode_util")}</button>
+          ${hasGlobal ? `<button class="btn btn-xs ${this.mode === "global" ? "btn-primary" : "btn-secondary"}" data-kw-mode="global">${t("kw_mode_global")}</button>` : ""}
           <span class="kw-tail-slot">${tailBadge}</span>
         </div>
         <div class="kw-legend">
           ${legendHtml}
-          <span class="kw-leg-item"><span class="kw-swatch kw-swatch-stall"></span>STALL</span>
+          <span class="kw-leg-sep"></span>
+          ${stallLegendHtml()}
         </div>
         <div class="kw-tools">
           <button class="btn btn-secondary btn-xs" data-kw-act="back" title="返回上一视角" disabled>↩</button>
@@ -169,11 +232,16 @@ export class KernelWaveCanvas {
         <div class="tl-tooltip" style="display:none;"></div>
       </div>
       <div class="kw-footer mono muted">
-        <span>滚轮: 缩放 · 左键拖拽: 平移 · Shift+拖拽 / 右键拖拽: 测算周期 Δcyc · W/A/S/D · F: 全景</span>
+        <span>${t("kw_help")}</span>
+        <span class="kw-legend">${t("kw_strip")} ${[2, 3, 4, 1].map((id) => `<span class="kw-leg-item"><span class="kw-swatch kw-swatch-strip" style="background:${STATE_COLORS[id]}"></span>${["", "IDLE", "EXEC", "WAIT", "STALL"][id]}</span>`).join("")}</span>
         <span class="kw-measure-readout"></span>
       </div>
     `;
 
+    if (this.sharedSpan) {
+      this.container.querySelector(".kw-bar").style.display = "none";
+      this.container.querySelector(".kw-footer").style.display = "none";
+    }
     this.stageEl = this.container.querySelector(".kw-stage");
     this.canvas = this.container.querySelector(".kw-canvas");
     this.ctx = this.canvas.getContext("2d");
@@ -183,21 +251,26 @@ export class KernelWaveCanvas {
   }
 
   _buildStallPattern() {
-    const p = document.createElement("canvas");
-    p.width = 8;
-    p.height = 8;
-    const g = p.getContext("2d");
-    g.fillStyle = "rgba(239, 68, 68, 0.34)";
-    g.fillRect(0, 0, 8, 8);
-    g.strokeStyle = "rgba(239, 68, 68, 0.82)";
-    g.lineWidth = 1.4;
-    g.beginPath();
-    g.moveTo(-2, 8);
-    g.lineTo(8, -2);
-    g.moveTo(2, 10);
-    g.lineTo(10, 2);
-    g.stroke();
-    this._stallPattern = this.ctx.createPattern(p, "repeat");
+    this._stallPatterns = {};
+    for (const [kind, st] of Object.entries(STALL_STYLES)) {
+      const p = document.createElement("canvas");
+      p.width = 8;
+      p.height = 8;
+      const g = p.getContext("2d");
+      g.fillStyle = `rgba(${st.rgb}, 0.3)`;
+      g.fillRect(0, 0, 8, 8);
+      if (st.slant) {
+        g.strokeStyle = `rgba(${st.rgb}, 0.8)`;
+        g.lineWidth = 1.4;
+        g.beginPath();
+        for (const off of [-4, 4, 12]) {
+          g.moveTo(off - 4, st.slant > 0 ? 10 : -2);
+          g.lineTo(off + 8, st.slant > 0 ? -2 : 10);
+        }
+        g.stroke();
+      }
+      this._stallPatterns[kind] = this.ctx.createPattern(p, "repeat");
+    }
   }
 
   _syncBounds() {
@@ -207,6 +280,7 @@ export class KernelWaveCanvas {
     } else {
       this.clockMin = Math.max(0, Number(this.waveData.clock_min || 0));
       this.clockMax = Math.max(this.clockMin + 10, Number(this.waveData.clock_max || 100));
+      if (this.sharedSpan) this.clockMax = this.clockMin + Math.max(10, this.sharedSpan);
     }
     this.viewStart = this.clockMin;
     this.viewEnd = this.clockMax;
@@ -216,7 +290,7 @@ export class KernelWaveCanvas {
     if (this.mode === "global") return this.globalView?.lanes || [];
     return this.mode === "util"
       ? this.waveData.util_lanes || []
-      : this.waveData.lanes || [];
+      : this.slotRows;
   }
 
   _rowHeight() {
@@ -244,7 +318,7 @@ export class KernelWaveCanvas {
     if (this._destroyed) return;
     const w = Math.max(400, this.stageEl.clientWidth || 800);
     const rows = this._rows();
-    const h = Math.max(150, Math.min(440, this.rulerH + rows.length * this._rowHeight() + 10));
+    const h = Math.max(this.sharedSpan ? 60 : 150, Math.min(this.sharedSpan ? 700 : 440, this.rulerH + rows.length * this._rowHeight() + 10));
     const dpr = window.devicePixelRatio || 1;
     this.width = w;
     this.height = h;
@@ -603,7 +677,8 @@ export class KernelWaveCanvas {
       <div class="tl-tt-name">#${hit.line} ${isa ? isa.inst.slice(0, 72) : p.name}</div>
       <div class="tl-tt-row"><span class="muted">Pipe</span><strong style="color:${p.color}">${p.name}</strong></div>
       <div class="tl-tt-row"><span class="muted">Clock</span><span>${hit.clock.toLocaleString()} cyc</span></div>
-      <div class="tl-tt-row"><span class="muted">Total / Exec / Stall</span><span>${hit.cycles} / ${execCyc} / <strong style="color:#ef4444">${hit.stall}</strong> cyc</span></div>
+      <div class="tl-tt-row"><span class="muted">Total / Exec / Stall</span><span>${hit.cycles} / ${execCyc} / <strong style="color:rgb(${STALL_STYLES[stallClass(isa)].rgb})">${hit.stall}</strong> cyc</span></div>
+      ${hit.stall > 0 ? `<div class="tl-tt-row"><span class="muted">${t(`kw_stall_${stallClass(isa)}`)}</span><span>${t(`kw_stall_${stallClass(isa)}_tip`)}</span></div>` : ""}
       ${this.mode === "cu" ? `<div class="tl-tt-row"><span class="muted">Iteration</span><span>#${hit.iteration}</span></div>` : ""}
       ${isa?.source_ref ? `<div class="tl-tt-detail">${isa.source_ref}</div>` : ""}
     `;
@@ -628,6 +703,8 @@ export class KernelWaveCanvas {
     const th = getTheme();
     const w = this.width;
     const h = this.height;
+    const rows = this._rows();
+    const rowH = this._rowHeight();
 
     ctx.fillStyle = th.bg;
     ctx.fillRect(0, 0, w, h);
@@ -642,7 +719,8 @@ export class KernelWaveCanvas {
     const span = Math.max(1, this.viewEnd - this.viewStart);
     const plotW = Math.max(1, w - this.labelW);
     const tickStep = niceStep(span / Math.max(4, plotW / 110));
-    const firstTick = Math.ceil(this.viewStart / tickStep) * tickStep;
+    const origin = this.sharedSpan ? this.clockMin : 0;
+    const firstTick = origin + Math.ceil((this.viewStart - origin) / tickStep) * tickStep;
 
     ctx.font = `10.5px ${th.fontMono}`;
     ctx.textBaseline = "middle";
@@ -656,7 +734,8 @@ export class KernelWaveCanvas {
       ctx.stroke();
 
       ctx.fillStyle = th.muted;
-      ctx.fillText(`${fmtCycles(c)} cyc`, x + 4, this.rulerH / 2);
+      const tick = `${fmtCycles(c - origin)} cyc`;
+      if (x + 8 + ctx.measureText(tick).width < w) ctx.fillText(tick, x + 4, this.rulerH / 2);
     }
 
     // Left header label
@@ -670,9 +749,6 @@ export class KernelWaveCanvas {
       10,
       this.rulerH / 2
     );
-
-    const rows = this._rows();
-    const rowH = this._rowHeight();
 
     ctx.save();
     ctx.beginPath();
@@ -714,11 +790,13 @@ export class KernelWaveCanvas {
       }
 
       // Wave active window backdrop in CU mode
-      if (this.mode === "cu" && row.begin != null && row.end != null) {
-        const bx = this._clockToX(row.begin);
-        const ex = this._clockToX(row.end);
-        ctx.fillStyle = row.is_target ? "rgba(56,189,248,0.06)" : "rgba(148,163,184,0.05)";
-        ctx.fillRect(Math.max(this.labelW, bx), y + 4, Math.max(1, ex - bx), 21);
+      if (this.mode === "cu") {
+        for (const wv of row.waves) {
+          const bx = this._clockToX(wv.begin);
+          const ex = this._clockToX(wv.end);
+          ctx.fillStyle = wv.is_target ? "rgba(56,189,248,0.10)" : "rgba(148,163,184,0.07)";
+          ctx.fillRect(Math.max(this.labelW, bx), y + 4, Math.max(1, ex - bx), 21);
+        }
       }
 
       // Draw Wave State slim bar (CU mode)
@@ -742,7 +820,9 @@ export class KernelWaveCanvas {
       const toks = row.tokens || [];
 
       for (let i = 0; i < toks.length; i++) {
-        const [clk, ttype, stall, cyc, ln] = toks[i];
+        const [clk, ttype, rawStall, cyc, ln] = toks[i];
+        const kind = this.stallKind.get(ln) || "issue";
+        const stall = blockedCycles(kind, rawStall, cyc);
         if (clk + cyc < this.viewStart) continue;
         if (clk > this.viewEnd) break;
 
@@ -755,7 +835,7 @@ export class KernelWaveCanvas {
         if (stall > 0 && this.mode === "cu") {
           const sx1 = Math.min(x1, this._clockToX(clk + stall));
           const sw = Math.max(1, sx1 - x0);
-          ctx.fillStyle = this._stallPattern || "rgba(239,68,68,0.55)";
+          ctx.fillStyle = this._stallPatterns[kind] || "rgba(239,68,68,0.55)";
           ctx.fillRect(x0, barY, sw, barH);
           const ew = x1 - sx1;
           if (ew > 0.5) {
@@ -781,12 +861,22 @@ export class KernelWaveCanvas {
         if (bw >= 40) {
           const isa = this.isaMap.get(ln);
           const lbl = isa?.mnemonic || pal.name;
-          ctx.fillStyle = contrastInk(pal.color);
+          const onStall = this.mode === "cu" && stall > cyc / 2;
+          ctx.fillStyle = onStall ? th.text : contrastInk(pal.color);
           ctx.font = `600 10px ${th.fontMono}`;
           const maxChars = Math.floor((bw - 6) / 6.2);
           if (maxChars >= 3) {
             ctx.fillText(lbl.slice(0, maxChars), x0 + 3, barY + barH / 2);
           }
+        }
+      }
+
+      // Start marker of every wave that shares this slot
+      if (this.mode === "cu") {
+        ctx.fillStyle = th.text;
+        for (const wv of row.waves) {
+          const bx = this._clockToX(wv.begin);
+          if (bx >= this.labelW && bx <= w) ctx.fillRect(bx, y + 2, 1.5, 31);
         }
       }
 
@@ -829,6 +919,12 @@ export class KernelWaveCanvas {
       ctx.fillStyle = row.is_target ? th.text : th.muted;
       ctx.font = `${row.is_target ? "700" : "500"} 11px ${th.fontMono}`;
       ctx.fillText((row.label || row.name || "").slice(0, 22), 10, y + rowH / 2);
+      if (row.sub) {
+        ctx.fillStyle = th.muted;
+        ctx.textAlign = "right";
+        ctx.fillText(row.sub, this.labelW - 8, y + rowH / 2);
+        ctx.textAlign = "left";
+      }
 
       ctx.strokeStyle = th.divider;
       ctx.beginPath();

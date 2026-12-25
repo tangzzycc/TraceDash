@@ -7,8 +7,11 @@
 import { t } from "./i18n.js";
 
 export const CATEGORY_COLORS = {
+  LoRA: "#f43f5e",
   "GEMM / MatMul": "#38bdf8",
+  MoE: "#f97316",
   Attention: "#a78bfa",
+  "Hyper Connection": "#eab308",
   Convolution: "#fb923c",
   "Triton Custom": "#22d3ee",
   "Norm & Elementwise": "#34d399",

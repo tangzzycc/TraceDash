@@ -2,7 +2,7 @@
 
 Lightweight GPU performance & serving dashboard with **two decoupled workspaces** — zero engine patches, zero Node.js, zero Docker.
 
-- **Serving Ops (`#serving`)** — Real-time metrics, multi-stage DAG, built-in 60fps Canvas timeline, and A/B Trace Diff for **`vLLM`** and **`vLLM-Omni`** (AR text, streaming Audio/TTS, Diffusion, Realtime).
+- **Serving Ops (`#serving`)** — Real-time metrics, multi-stage DAG, built-in 60fps Canvas timeline, and A/B Trace Diff with one-step side-by-side kernel lanes for **`vLLM`** and **`vLLM-Omni`** (AR text, streaming Audio/TTS, Diffusion, Realtime).
 - **Kernel Studio (`#kernel-lab`)** — Standalone, engine-free single-kernel microarchitecture profiler powered by **`rocprofv3` ATT / PMC** (Compute Unit / Pipe Utilization / Global View timelines, `gfx10+` Hidden Latency, Waitcnt arcs, Source ↔ ISA, Occupancy Limiter, and Kernel A/B Diff).
 - **Hardware Telemetry** — AMD ROCm sysfs/KFD/hwmon (VRAM + unified GTT, PPT/edge/SCLK), AMD XDNA NPU, optional NVIDIA NVML, and host memory PSI.
 - **Offline-Ready Web UI** — Single Python package (`FastAPI` + `SQLite WAL`), 3 synced themes (`Obsidian` / `Nordic` / `Daylight`), live **中文 / EN** toggle, and built-in visual playbooks.
